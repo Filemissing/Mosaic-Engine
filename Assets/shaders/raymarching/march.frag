@@ -1,5 +1,7 @@
 #version 430 core
 
+#include "./include helpers/lookup.glsl"
+
 in vec2 uv;
 out vec4 FragColor;
 

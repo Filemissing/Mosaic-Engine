@@ -1,6 +1,7 @@
 #version 430 core
-
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+
+#include "./include helpers/lookup.glsl"
 
 // one invocation per pool texel of the bricks being rebaked: (box bricks * BRICK_STORE) per axis
 layout(rgba16f, binding = 0) uniform readonly image3D finalSeeds; // chunk-local

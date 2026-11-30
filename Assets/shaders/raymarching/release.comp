@@ -1,6 +1,8 @@
 #version 430 core
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 
+#include "./include helpers/lookup.glsl"
+
 // returns the pool slots of the dirty bricks in a box to the free list, before they're re-allocated
 layout(r8, binding = 0) uniform readonly image3D dirtyTex;
 layout(rgba32f, binding = 1) uniform readonly image3D lookupTex;
