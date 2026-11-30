@@ -12,8 +12,8 @@ namespace core {
     private:
         bool isMoving = false;
     public:
-        float moveSpeed = 5000.0f;
-        float rotateSpeed = 20000.0f;
+        float moveSpeed = 500.0f;
+        float rotateSpeed = 0.1f;
 
         PlayerController() = default;
         PlayerController(GameObject* gameObject) : PlayerController() {gameObject->AddComponent(this);};
