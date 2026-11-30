@@ -83,7 +83,7 @@ namespace core {
         static constexpr int BRICK_STORE = BRICK_CORE + 1; // 9 — includes the apron sample
         static constexpr int HALO = 2 * BRICK_CORE;       // voxels of context around a chunk; also the distance truncation
 
-        glm::ivec3 brickPoolDim = glm::ivec3(64); // the dimensions of the brick pool
+        glm::ivec3 brickPoolDim = glm::ivec3(128); // the dimensions of the brick pool
 
         gl::StorageBuffer freeListBuffer{gl::ssbo::FreeList}; // SSBO binding 1: int freeCount, int droppedBricks, uint freeSlots[capacity]
 

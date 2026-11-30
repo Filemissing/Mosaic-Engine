@@ -102,9 +102,10 @@ namespace core {
         for (int levelIndex = 0; levelIndex < treeLevelCount; levelIndex++) {
             OctreeLevel& level = treeLevels[levelIndex];
             const int scale = 1 << levelIndex;                         // 1, 2, 4, 8, ...
+            const glm::vec3 center = 0.5f * (worldMin + worldMax);
             level.voxelSize = finestVoxelSize * static_cast<float>(scale);
-            level.gridOrigin = worldMin;                               // every level covers the same root box
-            level.brickGridResolution = finestGridBricks / scale;      // 128, 64, 32, 16, 8
+            level.brickGridResolution = finestGridBricks; // each level has the same amount of bricks, just double the size
+            level.gridOrigin = center - glm::vec3(0.5f * level.GridSize()); // GridSize() = bricks * BRICK_CORE * voxelSize
             EnsureLevelResourcesSized(level);
         }
         EnsureBrickPoolSized();

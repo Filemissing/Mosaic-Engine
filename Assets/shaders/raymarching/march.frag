@@ -97,8 +97,22 @@ struct BrickSample {
 };
 
 BrickSample findBrick(vec3 p) {
-    // step 2: every level is fully baked, so the finest one (0) always answers unless a level is forced.
-    int level = (_ForceLevel >= 0) ? min(_ForceLevel, _LevelCount - 1) : 0;
+    int level = _LevelCount - 1; // the coarsest level covers the most, so it answers when nothing finer does
+    if (_ForceLevel >= 0) {
+        level = min(_ForceLevel, _LevelCount - 1);
+    } else {
+        // from fine to coarse: the first level whose box contains p wins
+        for (int candidate = 0; candidate < _LevelCount - 1; candidate++) {
+            vec3 voxel = (p - _LevelGridOrigin[candidate]) / _LevelVoxelSize[candidate];
+            float gridVoxels = float(_LevelGridBricks[candidate] * BRICK_CORE);
+            // stay one brick away from the box edge: the bake had no halo there, so distances near the edge are worse
+            float margin = float(BRICK_CORE);
+            if (all(greaterThanEqual(voxel, vec3(margin))) && all(lessThan(voxel, vec3(gridVoxels - margin)))) {
+                level = candidate;
+                break;
+            }
+        }
+    }
 
     BrickSample s;
     s.level = level;
@@ -451,8 +465,8 @@ vec3 shadeHit(vec3 pos, vec3 viewDir, float footprint) {
 
 bool intersectAABB(vec3 ro, vec3 rd, out float tEnter, out float tExit) {
     vec3 invD = 1.0 / rd;
-    vec3 gridMax = _LevelGridOrigin[0] + vec3(float(_LevelGridBricks[0] * BRICK_CORE) * _LevelVoxelSize[0]);
-    vec3 t0 = (_LevelGridOrigin[0] - ro) * invD;
+    vec3 gridMax = _LevelGridOrigin[_LevelCount - 1] + vec3(float(_LevelGridBricks[_LevelCount - 1] * BRICK_CORE) * _LevelVoxelSize[_LevelCount - 1]);
+    vec3 t0 = (_LevelGridOrigin[_LevelCount - 1] - ro) * invD;
     vec3 t1 = (gridMax - ro) * invD;
     vec3 tMin = min(t0, t1);
     vec3 tMax = max(t0, t1);
