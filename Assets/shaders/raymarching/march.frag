@@ -463,6 +463,21 @@ vec3 shadeHit(vec3 pos, vec3 viewDir, float footprint) {
     return lighting(s2, pos, viewDir);
 }
 
+// debug tint per level: white = finest, then increasingly "far" colours
+vec3 levelTint(int level) {
+    const vec3 tints[8] = vec3[](
+            vec3(1.0, 1.0, 1.0),   // 0 white
+            vec3(1.0, 0.4, 0.4),   // 1 red
+            vec3(0.4, 1.0, 0.4),   // 2 green
+            vec3(0.4, 0.6, 1.0),   // 3 blue
+            vec3(1.0, 1.0, 0.3),   // 4 yellow
+            vec3(1.0, 0.4, 1.0),   // 5 magenta
+            vec3(0.3, 1.0, 1.0),   // 6 cyan
+            vec3(1.0, 0.6, 0.2)    // 7 orange
+    );
+    return tints[clamp(level, 0, 7)];
+}
+
 bool intersectAABB(vec3 ro, vec3 rd, out float tEnter, out float tExit) {
     vec3 invD = 1.0 / rd;
     vec3 gridMax = _LevelGridOrigin[_LevelCount - 1] + vec3(float(_LevelGridBricks[_LevelCount - 1] * BRICK_CORE) * _LevelVoxelSize[_LevelCount - 1]);
@@ -520,7 +535,9 @@ void main() {
         nextView.xyz /= nextView.w;
         vec3 nextDir = normalize((_InvView * vec4(nextView.xyz, 0.0)).xyz);
         float footprint = t * acos(clamp(dot(rd, nextDir), -1.0, 1.0));
-        FragColor = vec4(shadeHit(pos, -rd, footprint), 1.0);
+        vec3 shaded = shadeHit(pos, -rd, footprint);
+        if (_ShowLevels == 1) shaded *= levelTint(findBrick(pos).level);
+        FragColor = vec4(shaded, 1.0);
     } else {
         FragColor = texture(_MainTex, uv);
     }
