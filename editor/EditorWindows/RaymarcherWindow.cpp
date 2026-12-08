@@ -39,7 +39,7 @@ namespace editor::editorWindows {
                 backend->PrepareBake();
                 backend->Bake(Editor::activeScene->primitives);
             }
-            ImGui::TextDisabled("The settings below are only available for v7-materials (the current Raymarcher).");
+            ImGui::TextDisabled("The settings below are only available for v8-lods (the current Raymarcher).");
             ImGui::TextDisabled("Older versions use their own defaults; the Version Benchmark window sets them for runs.");
             return;
         }

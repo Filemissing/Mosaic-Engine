@@ -100,7 +100,7 @@ namespace core {
         ppTex[0] = ppTex[1] = 0;
         ppDepth[0] = ppDepth[1] = 0;
 
-        SetRaymarchVersion("v7-materials");
+        SetRaymarchVersion("v8-lods");
     }
     Renderer::~Renderer() {
         DestroyFbo();

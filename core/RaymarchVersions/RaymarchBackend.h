@@ -32,6 +32,10 @@ namespace core {
         // brick pool size in bricks per axis, for versions with a sparse brick pool (v3 and later); takes effect on
         // the next SetVolume. Returns false for versions without a pool.
         virtual bool SetBrickPoolDim(glm::ivec3 dim) { return false; }
+        // scratch VRAM budget of the chunked bake (v6 and later); takes effect on the next SetVolume
+        virtual bool SetBakeBudgetMiB(int mib) { return false; }
+        // brick pool slots in use and bricks that did not fit, after the last bake (v6 and later)
+        virtual bool GetPoolStats(int& slotsUsed, int& droppedBricks) const { return false; }
         virtual void SetMarchParams(int maxSteps, float maxDist, float surfDist) = 0;
 
         // anything the version needs before Bake that is not part of the bake itself (e.g. noise textures)

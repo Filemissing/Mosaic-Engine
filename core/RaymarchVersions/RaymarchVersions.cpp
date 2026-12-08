@@ -17,6 +17,7 @@
 #include "v4/Raymarcher.h"
 #include "v5/Raymarcher.h"
 #include "v6/Raymarcher.h"
+#include "v7/Raymarcher.h"
 
 namespace core {
     namespace {
@@ -112,7 +113,7 @@ namespace core {
             }
         };
 
-        // ---- v1 to v7: thin forwarding adapters ----
+        // ---- v1 to v8: thin forwarding adapters ----
         template <typename T>
         class VolumeAdapter : public RaymarchBackend {
         protected:
@@ -130,8 +131,30 @@ namespace core {
                 }
                 return false;
             }
+            bool SetBakeBudgetMiB(int mib) override {
+                if constexpr (requires(T* r) { r->bakeBudgetMiB = 0; }) {
+                    raymarcher->bakeBudgetMiB = mib;
+                    return true;
+                }
+                return false;
+            }
+            bool GetPoolStats(int& slotsUsed, int& droppedBricks) const override {
+                if constexpr (requires(T* r) { r->poolSlotsUsed; r->droppedBricks; }) {
+                    slotsUsed = raymarcher->poolSlotsUsed;
+                    droppedBricks = raymarcher->droppedBricks;
+                    return true;
+                }
+                return false;
+            }
             void SetVolume(glm::ivec3 resolution, glm::vec3 worldMin, glm::vec3 worldMax) override {
-                raymarcher->SetWorldBounds(worldMin, worldMax);
+                if constexpr (requires(T* r) { r->SetWorldBounds(worldMin, worldMax); }) {
+                    raymarcher->SetWorldBounds(worldMin, worldMax);
+                } else {
+                    // v8 (LOD levels) has no bounds: its finest level spans level0Size around volumeCenter with
+                    // `resolution` voxels, which gives the same box and voxel size as the other versions
+                    raymarcher->level0Size = worldMax.x - worldMin.x;
+                    raymarcher->volumeCenter = 0.5f * (worldMin + worldMax);
+                }
                 raymarcher->EnsureVolumeSized(resolution);
                 raymarcher->MarkDirty();
             }
@@ -195,14 +218,27 @@ namespace core {
             }
         };
 
-        // the current Raymarcher: v6 plus per-primitive materials (textures, surface shaders) and the scene's lights
-        class V7Materials : public VolumeAdapter<Raymarcher> {
+        // v6 plus per-primitive materials (textures, surface shaders) and the scene's lights
+        class V7Materials : public VolumeAdapter<v7::Raymarcher> {
         public:
             const char* Id() const override { return "v7-materials"; }
             bool SupportsTerrain() const override { return true; }
             void PrepareBake() override { raymarcher->BakeNoise(); }
             void Update(const std::vector<Primitive*>& primitives, glm::vec3 cameraPos) override {
                 raymarcher->UpdateDynamic(primitives, cameraPos); // also loads materials and rebuilds the march shader
+            }
+        };
+
+        // the current Raymarcher: v7 split into LOD levels, each levelRatio times coarser and bigger than the last
+        class V8Lods : public VolumeAdapter<Raymarcher> {
+        public:
+            // the boxes stay where SetVolume puts them, so every version covers the same region at the same resolution
+            V8Lods() { raymarcher->followCamera = false; }
+            const char* Id() const override { return "v8-lods"; }
+            bool SupportsTerrain() const override { return true; }
+            void PrepareBake() override { raymarcher->BakeNoise(); }
+            void Update(const std::vector<Primitive*>& primitives, glm::vec3 cameraPos) override {
+                raymarcher->UpdateDynamic(primitives, cameraPos);
             }
             Raymarcher* GetCurrentRaymarcher() override { return raymarcher; }
         };
@@ -224,8 +260,10 @@ namespace core {
                 [] { return std::unique_ptr<RaymarchBackend>(new V5SparseColor()); }},
             {"v6-dynamic-sparse", "Chunked sparse bake with per-frame dynamic re-baking of changed primitives", "3ad342e", true,
                 [] { return std::unique_ptr<RaymarchBackend>(new V6DynamicSparse()); }},
-            {"v7-materials", "v6 plus per-primitive materials (textures, surface shaders) lit by the scene's lights (current)", "current", true,
+            {"v7-materials", "v6 plus per-primitive materials (textures, surface shaders) lit by the scene's lights", "52f78fe", true,
                 [] { return std::unique_ptr<RaymarchBackend>(new V7Materials()); }},
+            {"v8-lods", "v7 split into LOD levels, each 2.25x coarser and bigger than the last (current)", "current", true,
+                [] { return std::unique_ptr<RaymarchBackend>(new V8Lods()); }},
         };
         return versions;
     }

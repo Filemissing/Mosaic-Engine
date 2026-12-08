@@ -32,7 +32,8 @@ namespace editor::editorWindows {
 
         // starts a run with every version enabled; quick = few frames, for checking that everything works.
         // The engine closes when the run ends.
-        static void RunFromCommandLine(const std::string& sceneName, bool quick);
+        // only: comma-separated version ids to run, empty = every version
+        static void RunFromCommandLine(const std::string& sceneName, bool quick, const std::string& only = "");
 
         // stops a running benchmark, writing what was measured so far
         static void Stop(const std::string& reason) { if (IsRunning()) Abort(reason); }
@@ -49,6 +50,7 @@ namespace editor::editorWindows {
         static glm::ivec2  s_renderSize;
         static glm::ivec3  s_volumeResolution;
         static glm::ivec3  s_brickPoolDim; // applied to every version with a brick pool, so their memory compares fairly
+        static int         s_bakeBudgetMiB; // scratch budget of the chunked bake (v6 and later), same reason
         static glm::vec3   s_worldMin, s_worldMax;
         static int         s_maxSteps;
         static float       s_maxDist, s_surfDist;

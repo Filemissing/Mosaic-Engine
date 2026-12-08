@@ -68,8 +68,12 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         if (std::string(argv[i]) == "--version-benchmark" && i + 1 < argc) {
             bool quick = false;
-            for (int j = 1; j < argc; j++) quick |= std::string(argv[j]) == "--quick";
-            editorWindows::VersionBenchmark::RunFromCommandLine(argv[i + 1], quick);
+            std::string only; // --only v7-materials,v8-lods
+            for (int j = 1; j < argc; j++) {
+                quick |= std::string(argv[j]) == "--quick";
+                if (std::string(argv[j]) == "--only" && j + 1 < argc) only = argv[j + 1];
+            }
+            editorWindows::VersionBenchmark::RunFromCommandLine(argv[i + 1], quick, only);
         }
     }
 
