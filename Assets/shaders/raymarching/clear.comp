@@ -8,9 +8,13 @@ layout(r8, binding = 0) uniform writeonly image3D target;
 uniform vec3 _Origin;
 uniform vec3 _Dim;
 uniform float _Value;
+uniform vec3 _WrapOffset; // brick grids of a level are stored wrapped, see lookup.glsl
+uniform int _WrapSize;    // 0 = plain box (brickFlags), otherwise the level's bricks per axis
 
 void main() {
     ivec3 i = ivec3(gl_GlobalInvocationID);
     if (any(greaterThanEqual(i, ivec3(_Dim)))) return;
-    imageStore(target, ivec3(_Origin) + i, vec4(_Value));
+    ivec3 texel = ivec3(_Origin) + i;
+    if (_WrapSize > 0) texel = (texel + ivec3(_WrapOffset)) % _WrapSize;
+    imageStore(target, texel, vec4(_Value));
 }

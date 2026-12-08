@@ -4,24 +4,47 @@
 
 #include "ComputeShader.h"
 
+#include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <glm/gtc/type_ptr.inl>
 
 namespace core {
-    static std::string ReadFileToString(const std::string& filePath) {
-        std::ifstream fileStream(filePath, std::ios::in);
-        if (!fileStream.is_open()) {
-            printf("Could not open file: %s\n", filePath.c_str());
+    // Replaces every `#include "file"` line with that file's contents, recursively. Paths are relative to the file that includes them.
+    inline std::string ExpandIncludes(const std::filesystem::path& path, int depth = 0) {
+        if (depth > 8) {
+            std::cerr << "Include nesting too deep (circular include?) in " << path << std::endl;
             return "";
         }
-        std::stringstream buffer;
-        buffer << fileStream.rdbuf();
-        return buffer.str();
+        std::ifstream file(path);
+        if (!file) {
+            std::cerr << "Can't open shader file " << path << std::endl;
+            return "";
+        }
+
+        std::string result;
+        std::string line;
+        int lineNumber = 0;
+        while (std::getline(file, line)) {
+            lineNumber++;
+            const size_t firstChar = line.find_first_not_of(" \t");
+            const bool isInclude = firstChar != std::string::npos && line.compare(firstChar, 8, "#include") == 0;
+            if (!isInclude) {
+                result += line + "\n";
+                continue;
+            }
+            const size_t openQuote = line.find('"', firstChar);
+            const size_t closeQuote = line.find('"', openQuote + 1);
+            const std::string includeName = line.substr(openQuote + 1, closeQuote - openQuote - 1);
+            result += ExpandIncludes(path.parent_path() / includeName, depth + 1);
+            result += "#line " + std::to_string(lineNumber + 1) + "\n";
+        }
+        return result;
     }
 
     ComputeShader::ComputeShader(const std::string& computeShaderPath) {
-        const std::string shaderText = ReadFileToString(computeShaderPath);
+        const std::string shaderText = ExpandIncludes(computeShaderPath);
         const char* src = shaderText.c_str();
 
         GLuint shader = glCreateShader(GL_COMPUTE_SHADER);

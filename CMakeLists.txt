@@ -102,6 +102,13 @@ set(IMGUI_SOURCES
         core/RaymarchVersions/v6/Raymarcher.h
         editor/EditorWindows/VersionBenchmark.cpp
         editor/EditorWindows/VersionBenchmark.h
+        "core/GL/Texture3D.cpp"
+        "core/GL/Texture3D.h"
+        "core/GL/Texture2D.cpp"
+        "core/GL/Texture2D.h"
+        "core/GL/TextureFormat.h"
+        core/GL/StorageBuffer.cpp
+        core/GL/StorageBuffer.h
 )
 
 add_executable(RawEngine main.cpp

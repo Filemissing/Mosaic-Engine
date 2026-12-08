@@ -18,8 +18,8 @@
                 },
                 {
                     "type": "PlayerController",
-                    "moveSpeed": 500.0,
-                    "rotateSpeed": 10000.0
+                    "moveSpeed": 50.0,
+                    "rotateSpeed": 0.1
                 }
             ],
             "transform": {

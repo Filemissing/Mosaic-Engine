@@ -62,8 +62,7 @@ int main(int argc, char** argv) {
     RenderSettings::Init();
 
     //Scene
-    auto* scene1 = SceneManager::LoadScene("Showcase");
-    Editor::activeScene = scene1;
+    SceneManager::SetActiveScene(SceneManager::LoadScene("Showcase"));
 
     // RawEngine --version-benchmark <scene> [--quick]: compare every raymarcher version, then exit
     for (int i = 1; i < argc; i++) {
@@ -73,10 +72,6 @@ int main(int argc, char** argv) {
             editorWindows::VersionBenchmark::RunFromCommandLine(argv[i + 1], quick);
         }
     }
-
-    // Texture CMGaToTexture("Assets/textures/CMGaTo_crop.png");
-    // Texture MarbleTexture("Assets/textures/Marble.png");
-    // Texture MetalTexture("Assets/textures/Metal.png");
 
     bool hasMeminfo = HasNVXMemoryInfo();
     printf("VRam info available: %s \n", hasMeminfo ? "yes" : "no");
@@ -89,17 +84,6 @@ int main(int argc, char** argv) {
 
         // draw the editor
         Editor::Draw();
-
-        // set material values
-        // if (auto CMGaTo = Editor::activeScene->FindGameObjectByName("CMGaTo")) {
-        //     CMGaTo->GetComponent<MeshRenderer>()->GetMaterial()->SetTexture("_MainTex", CMGaToTexture.getId());
-        // }
-        // if (auto Suzanne = Editor::activeScene->FindGameObjectByName("Suzanne")) {
-        //     Suzanne->GetComponent<MeshRenderer>()->GetMaterial()->SetTexture("_MainTex", MarbleTexture.getId());
-        // }
-        // if (auto Sphere = Editor::activeScene->FindGameObjectByName("Sphere")) {
-        //     Sphere->GetComponent<MeshRenderer>()->GetMaterial()->SetTexture("_MainTex", MetalTexture.getId());
-        // }
 
         if (Editor::activeScene != nullptr)
             Editor::activeScene->Update();

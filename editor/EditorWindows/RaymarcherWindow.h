@@ -12,10 +12,11 @@ namespace editor::editorWindows {
         core::Raymarcher* raymarcher = nullptr;
 
         // the volume is always a cube, so the window edits one value per setting (read from the raymarcher in OnEnable)
-        int pendingRes = 1024;
-        float pendingWorldMin = -100.0f;
-        float pendingWorldMax = 100.0f;
-        int pendingBrickPoolDim = 64;
+        int pendingRes = 640;
+        int pendingLevelCount = 4;
+        float pendingLevelRatio = 2.25f;
+        float pendingLevel0Size = 128.0f;
+        int pendingBrickPoolDim = 72;
 
     public:
         void OnEnable() override;

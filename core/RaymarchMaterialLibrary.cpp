@@ -25,12 +25,36 @@ namespace core {
         const char* TEXTURE_FOLDER = "Assets/textures";
         constexpr int SNIPPET_SOURCE_BASE = 100; // #line source-string number of snippet n = 100 + n
 
-        std::string ReadFile(const std::string& path) {
-            std::ifstream stream(path);
-            if (!stream.is_open()) return "";
-            std::stringstream buffer;
-            buffer << stream.rdbuf();
-            return buffer.str();
+        // Replaces every `#include "file"` line with that file's contents, recursively. Paths are relative to the file that includes them.
+        std::string ExpandIncludes(const std::filesystem::path& path, int depth = 0) {
+            if (depth > 8) {
+                std::cerr << "Include nesting too deep (circular include?) in " << path << std::endl;
+                return "";
+            }
+            std::ifstream file(path);
+            if (!file) {
+                std::cerr << "Can't open shader file " << path << std::endl;
+                return "";
+            }
+
+            std::string result;
+            std::string line;
+            int lineNumber = 0;
+            while (std::getline(file, line)) {
+                lineNumber++;
+                const size_t firstChar = line.find_first_not_of(" \t");
+                const bool isInclude = firstChar != std::string::npos && line.compare(firstChar, 8, "#include") == 0;
+                if (!isInclude) {
+                    result += line + "\n";
+                    continue;
+                }
+                const size_t openQuote = line.find('"', firstChar);
+                const size_t closeQuote = line.find('"', openQuote + 1);
+                const std::string includeName = line.substr(openQuote + 1, closeQuote - openQuote - 1);
+                result += ExpandIncludes(path.parent_path() / includeName, depth + 1);
+                result += "#line " + std::to_string(lineNumber + 1) + "\n";
+            }
+            return result;
         }
 
         std::vector<std::string> ListFiles(const char* folder, std::initializer_list<const char*> extensions) {
@@ -249,7 +273,7 @@ namespace core {
         // ---- stitch: snippets at "// @SURFACE_FUNCTIONS", their switch cases at "// @SURFACE_DISPATCH" ----
         // Every snippet defines surface(); "#define surface surface_n" gives each one its own name. "#line 1 <100+n>"
         // makes compile errors in a snippet report its own line numbers, under source-string number 100 + n.
-        std::istringstream templateStream(ReadFile(fragmentTemplatePath));
+        std::istringstream templateStream(ExpandIncludes(fragmentTemplatePath));
         std::ostringstream source;
         std::string line;
         int lineNumber = 0;
@@ -261,7 +285,7 @@ namespace core {
                     int n = static_cast<int>(i) + 1;
                     source << "#define surface surface_" << n << "\n";
                     source << "#line 1 " << SNIPPET_SOURCE_BASE + n << "\n";
-                    source << ReadFile(snippets[i]) << "\n";
+                    source << ExpandIncludes(snippets[i]) << "\n";
                     source << "#undef surface\n";
                 }
                 source << "#line " << lineNumber + 1 << " 0\n";
@@ -275,7 +299,7 @@ namespace core {
         }
 
         std::string log;
-        GLuint vertex = Compile(GL_VERTEX_SHADER, ReadFile(vertexPath), log);
+        GLuint vertex = Compile(GL_VERTEX_SHADER, ExpandIncludes(vertexPath), log);
         GLuint fragment = vertex ? Compile(GL_FRAGMENT_SHADER, source.str(), log) : 0;
         if (!vertex || !fragment) {
             // name the snippet files in the log: "101(5)" -> "<snippet 1 path>(5)"

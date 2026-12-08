@@ -1,5 +1,7 @@
 #version 430 core
 
+#include "./include helpers/lookup.glsl"
+
 in vec2 uv;
 out vec4 FragColor;
 
@@ -22,20 +24,33 @@ layout(std430, binding = 0) readonly buffer PrimitiveBuffer {
 };
 uniform int primitiveCount;
 
-uniform vec3 _WorldMin;
-uniform vec3 _WorldMax;
+// LOD levels
+#define MAX_LEVELS 8
+uniform int   _LevelCount;
+uniform vec3  _LevelGridOrigin[MAX_LEVELS];  // world position of grid voxel (0, 0, 0)
+uniform float _LevelVoxelSize[MAX_LEVELS];   // world size of one voxel
+uniform int   _LevelGridBricks[MAX_LEVELS];  // bricks per axis
+uniform vec3  _LevelWrapOffset[MAX_LEVELS];  // box origin in world bricks, modulo the bricks per axis (see lookup.glsl)
+// one lookup texture per level, GLSL 4.3 can't index a sampler array per pixel
+uniform sampler3D _LookupTex0, _LookupTex1, _LookupTex2, _LookupTex3,
+_LookupTex4, _LookupTex5, _LookupTex6, _LookupTex7;
 
-uniform vec3 _Resolution;
-uniform vec3 _GridResolution;
+// debug
+uniform int _ForceLevel;   // -1 = automatic, otherwise always use this level
+uniform int _ShowLevels;   // 1 = tint every hit by the level it came from
+
+// brick pool
 uniform vec3 _PoolResolution;
 uniform int BRICK_CORE;
 uniform int BRICK_STORE;
 
+// camera
 uniform mat4 _InvView;
 uniform mat4 _InvProj;
 uniform vec3 _CameraPos;
 uniform float _Far;
 
+// march parameters
 uniform int _MaxSteps;
 uniform float _MaxDist;
 uniform float _SurfDist;
@@ -60,31 +75,80 @@ vec3 rayDirection() {
 }
 
 // -- volume sampling --
-vec3 worldToUVW(vec3 p) {
-    return (p - _WorldMin) / (_WorldMax - _WorldMin);
+vec4 fetchLookup(int level, ivec3 brickIndex) {
+    switch (level) {
+        case 0: return texelFetch(_LookupTex0, brickIndex, 0);
+        case 1: return texelFetch(_LookupTex1, brickIndex, 0);
+        case 2: return texelFetch(_LookupTex2, brickIndex, 0);
+        case 3: return texelFetch(_LookupTex3, brickIndex, 0);
+        case 4: return texelFetch(_LookupTex4, brickIndex, 0);
+        case 5: return texelFetch(_LookupTex5, brickIndex, 0);
+        case 6: return texelFetch(_LookupTex6, brickIndex, 0);
+        case 7: return texelFetch(_LookupTex7, brickIndex, 0);
+    }
+    return vec4(0.0);
 }
 
+// Everything the samplers need to know about the brick at a world position.
+struct BrickSample {
+    int level;          // the level that answered
+    vec3 voxel;         // continuous voxel coordinate in that level's grid
+    vec3 brickIndexF;   // the brick that contains it
+    vec4 lookup;        // that brick's lookup entry: xyz = pool origin, w = 1 data / 0 empty / -1 solid
+};
+
+// One level's answer for p: its brick (clamped into the box) and that brick's lookup entry, fetched wrapped.
+BrickSample sampleLevel(int level, vec3 p) {
+    BrickSample s;
+    s.level = level;
+    s.voxel = (p - _LevelGridOrigin[level]) / _LevelVoxelSize[level];
+    s.brickIndexF = clamp(floor(s.voxel / float(BRICK_CORE)), vec3(0.0), vec3(float(_LevelGridBricks[level]) - 1.0));
+    s.lookup = fetchLookup(level, wrapBrick(ivec3(s.brickIndexF), ivec3(_LevelWrapOffset[level]), _LevelGridBricks[level]));
+    return s;
+}
+
+// solidFallback: let a solid brick fall back to the coarser level too. Only the march wants that (see below); the
+// normal and shading samples must not, a coarser level's distance mixed into a gradient bumps thin shapes.
+BrickSample findBrick(vec3 p, bool solidFallback) {
+    if (_ForceLevel >= 0) {
+        BrickSample s = sampleLevel(min(_ForceLevel, _LevelCount - 1), p);
+        if (lookupIsPending(s.lookup)) s.lookup = vec4(0.0); // not baked yet, show it as empty
+        return s;
+    }
+
+    // from fine to coarse: the first level whose box contains p and that has baked the brick there wins
+    for (int candidate = 0; candidate < _LevelCount - 1; candidate++) {
+        vec3 voxel = (p - _LevelGridOrigin[candidate]) / _LevelVoxelSize[candidate];
+        float gridVoxels = float(_LevelGridBricks[candidate] * BRICK_CORE);
+        // stay one brick away from the box edge: the bake had no halo there, so distances near the edge are worse
+        float margin = float(BRICK_CORE);
+        if (all(greaterThanEqual(voxel, vec3(margin))) && all(lessThan(voxel, vec3(gridVoxels - margin)))) {
+            BrickSample s = sampleLevel(candidate, p);
+            // pending: the box just moved here. Solid: a ray only reaches a solid brick without crossing a surface
+            // brick first while a box move is half rebaked, drawing the solid brick would give a flat wall there.
+            // Both fall back to the coarser level; deep inside the terrain that one is solid too.
+            if (!lookupIsPending(s.lookup) && (!solidFallback || s.lookup.w > -0.5)) return s;
+        }
+    }
+
+    // the coarsest level covers the most, so it answers when nothing finer does
+    BrickSample s = sampleLevel(_LevelCount - 1, p);
+    if (lookupIsPending(s.lookup)) s.lookup = vec4(0.0);
+    return s;
+}
 float sampleVolumeRaw(vec3 p, float fallback) {
-    vec3 voxel = (p - _WorldMin) / (_WorldMax - _WorldMin) * _Resolution;
+    BrickSample s = findBrick(p, false);
+    if (s.lookup.w < 0.5) return fallback; // no data here — assume "same as center", contributes ~0 to the gradient
 
-    vec3 brickIndexF = floor(voxel / float(BRICK_CORE));
-    brickIndexF = clamp(brickIndexF, vec3(0.0), _GridResolution - 1.0);
-    ivec3 brickIndex = ivec3(brickIndexF);
-
-    vec4 lookup = texelFetch(_LookupTex, brickIndex, 0);
-    if (lookup.w < 0.5) return fallback; // no data here — assume "same as center", contributes ~0 to the gradient
-
-    vec3 localOffset = clamp(voxel - brickIndexF * float(BRICK_CORE), 0.0, float(BRICK_STORE - 1));
-    vec3 poolTexelCoord = lookup.xyz + localOffset;
+    vec3 localOffset = clamp(s.voxel - s.brickIndexF * float(BRICK_CORE), 0.0, float(BRICK_STORE - 1));
+    vec3 poolTexelCoord = s.lookup.xyz + localOffset;
     vec3 uvw = (poolTexelCoord + 0.5) / _PoolResolution;
     return texture(_BrickPoolTex, uvw).r;
 }
 
-vec3 calcNormal(vec3 p) {
+vec3 calcNormal(vec3 p, float e) {
     float center = sampleVolumeRaw(p, 0.0); // p itself is always inside an allocated brick — this hit, so fallback here is moot
     // one voxel: a fixed world-space offset blurs detail finer than itself (0.5 was ~2.5 voxels at 1024^3)
-    vec3 voxelSize = (_WorldMax - _WorldMin) / _Resolution;
-    float e = min(voxelSize.x, min(voxelSize.y, voxelSize.z));
     return normalize(vec3(
     sampleVolumeRaw(p + vec3(e,0,0), center) - sampleVolumeRaw(p - vec3(e,0,0), center),
     sampleVolumeRaw(p + vec3(0,e,0), center) - sampleVolumeRaw(p - vec3(0,e,0), center),
@@ -95,26 +159,20 @@ vec3 calcNormal(vec3 p) {
 float sampleVolumeWithSkip(vec3 p, vec3 rd, out float skipDist) {
     skipDist = 0.0;
 
-    vec3 voxel = (p - _WorldMin) / (_WorldMax - _WorldMin) * _Resolution;
+    BrickSample s = findBrick(p, true);
 
-    vec3 brickIndexF = floor(voxel / float(BRICK_CORE));
-    brickIndexF = clamp(brickIndexF, vec3(0.0), _GridResolution - 1.0);
-    ivec3 brickIndex = ivec3(brickIndexF);
-
-    vec4 lookup = texelFetch(_LookupTex, brickIndex, 0);
-
-    if (lookup.w >= 0.5) {
-        vec3 localOffset = clamp(voxel - brickIndexF * float(BRICK_CORE), 0.0, float(BRICK_STORE - 1));
-        vec3 poolTexelCoord = lookup.xyz + localOffset;
+    if (s.lookup.w >= 0.5) {
+        vec3 localOffset = clamp(s.voxel - s.brickIndexF * float(BRICK_CORE), 0.0, float(BRICK_STORE - 1));
+        vec3 poolTexelCoord = s.lookup.xyz + localOffset;
         vec3 uvw = (poolTexelCoord + 0.5) / _PoolResolution;
         return texture(_BrickPoolTex, uvw).r;
-    } else if (lookup.w <= -0.5) {
+    } else if (s.lookup.w <= -0.5) {
         skipDist = 0.0;
         return -1.0; // negative distance means inside surface
     } else {
         // compute this brick's world-space AABB and find where the ray exits it
-        vec3 brickWorldMin = _WorldMin + (brickIndexF * float(BRICK_CORE)) / _Resolution * (_WorldMax - _WorldMin);
-        vec3 brickWorldMax = _WorldMin + ((brickIndexF + 1.0) * float(BRICK_CORE)) / _Resolution * (_WorldMax - _WorldMin);
+        vec3 brickWorldMin = _LevelGridOrigin[s.level] + s.brickIndexF * float(BRICK_CORE) * _LevelVoxelSize[s.level];
+        vec3 brickWorldMax = brickWorldMin + vec3(float(BRICK_CORE) * _LevelVoxelSize[s.level]);
 
         vec3 invD = 1.0 / rd;
         vec3 t0 = (brickWorldMin - p) * invD;
@@ -161,7 +219,7 @@ layout(std430, binding = 6) readonly buffer MaterialBuffer {
 uniform int materialCount;
 uniform sampler2DArray _MaterialTextures;
 
-// what a surface shader gets...
+// surface shader input
 struct SurfaceInput {
     vec3 worldPos;
     vec3 worldNormal;
@@ -173,7 +231,7 @@ struct SurfaceInput {
     int primitive;
     int material;
 };
-// ...and what it produces
+// surface shader output
 struct SurfaceData {
     vec3 albedo;
     vec3 normal;       // world space
@@ -369,19 +427,18 @@ SurfaceInput makeInput(vec3 pos, vec3 normal, vec3 viewDir, float footprint, int
 
 // Shades a hit: the 8 voxel IDs around it give weights per primitive (Color Blend controls how hard the boundary is);
 // the two heaviest primitives are shaded with their own material and blended.
-vec3 shadeHit(vec3 pos, vec3 normal, vec3 viewDir, float footprint) {
-    vec3 voxel = (pos - _WorldMin) / (_WorldMax - _WorldMin) * _Resolution;
-    vec3 brickIndexF = clamp(floor(voxel / float(BRICK_CORE)), vec3(0.0), _GridResolution - 1.0);
-    vec4 lookup = texelFetch(_LookupTex, ivec3(brickIndexF), 0);
+vec3 shadeHit(vec3 pos, vec3 viewDir, float footprint) {
+    BrickSample s = findBrick(pos, false);
+    vec3 normal = calcNormal(pos, _LevelVoxelSize[s.level]);
 
     int primA = -1, primB = -1;
     float weightA = 0.0, weightB = 0.0;
-    if (lookup.w >= 0.5) {
-        vec3 local = voxel - brickIndexF * float(BRICK_CORE);
+    if (s.lookup.w >= 0.5) {
+        vec3 local = s.voxel - s.brickIndexF * float(BRICK_CORE);
         ivec3 base = ivec3(clamp(floor(local), 0.0, float(BRICK_STORE - 2))); // base + 1 stays inside the brick (apron)
         vec3 f = clamp(local - vec3(base), 0.0, 1.0);
         f = clamp((f - 0.5) / max(_ColorBlend, 1e-4) + 0.5, 0.0, 1.0); // 1 = full trilinear, 0 = nearest texel
-        ivec3 poolBase = ivec3(lookup.xyz) + base;
+        ivec3 poolBase = ivec3(s.lookup.xyz) + base;
 
         int ids[8];
         float weights[8];
@@ -410,21 +467,37 @@ vec3 shadeHit(vec3 pos, vec3 normal, vec3 viewDir, float footprint) {
     }
 
     SurfaceInput inA = makeInput(pos, normal, viewDir, footprint, primA);
-    SurfaceData s = evaluateMaterial(inA.material, inA);
+    SurfaceData s2 = evaluateMaterial(inA.material, inA);
     if (primB >= 0 && weightB > 0.01) {
         SurfaceInput inB = makeInput(pos, normal, viewDir, footprint, primB);
-        s = blendSurface(s, evaluateMaterial(inB.material, inB), weightB / (weightA + weightB));
+        s2 = blendSurface(s2, evaluateMaterial(inB.material, inB), weightB / (weightA + weightB));
     }
     // a primitive's flat color still tints its material, as before materials existed
-    s.albedo *= mix(primitives[primA].color.rgb, primB >= 0 ? primitives[primB].color.rgb : primitives[primA].color.rgb,
+    s2.albedo *= mix(primitives[primA].color.rgb, primB >= 0 ? primitives[primB].color.rgb : primitives[primA].color.rgb,
                     primB >= 0 ? weightB / (weightA + weightB) : 0.0);
-    return lighting(s, pos, viewDir);
+    return lighting(s2, pos, viewDir);
+}
+
+// debug tint per level: white = finest, then increasingly "far" colours
+vec3 levelTint(int level) {
+    const vec3 tints[8] = vec3[](
+            vec3(1.0, 1.0, 1.0),   // 0 white
+            vec3(1.0, 0.4, 0.4),   // 1 red
+            vec3(0.4, 1.0, 0.4),   // 2 green
+            vec3(0.4, 0.6, 1.0),   // 3 blue
+            vec3(1.0, 1.0, 0.3),   // 4 yellow
+            vec3(1.0, 0.4, 1.0),   // 5 magenta
+            vec3(0.3, 1.0, 1.0),   // 6 cyan
+            vec3(1.0, 0.6, 0.2)    // 7 orange
+    );
+    return tints[clamp(level, 0, 7)];
 }
 
 bool intersectAABB(vec3 ro, vec3 rd, out float tEnter, out float tExit) {
     vec3 invD = 1.0 / rd;
-    vec3 t0 = (_WorldMin - ro) * invD;
-    vec3 t1 = (_WorldMax - ro) * invD;
+    vec3 gridMax = _LevelGridOrigin[_LevelCount - 1] + vec3(float(_LevelGridBricks[_LevelCount - 1] * BRICK_CORE) * _LevelVoxelSize[_LevelCount - 1]);
+    vec3 t0 = (_LevelGridOrigin[_LevelCount - 1] - ro) * invD;
+    vec3 t1 = (gridMax - ro) * invD;
     vec3 tMin = min(t0, t1);
     vec3 tMax = max(t0, t1);
     tEnter = max(max(tMin.x, tMin.y), tMin.z);
@@ -470,7 +543,6 @@ void main() {
 
     if (hit) {
         vec3 pos = ro + rd * t;
-        vec3 normal = calcNormal(pos);
         // world size of one pixel at the hit: angle between this pixel's ray and the next one's, times the distance
         vec2 pixel = 1.0 / vec2(textureSize(_MainTex, 0));
         vec2 ndc = uv * 2.0 - 1.0;
@@ -478,7 +550,9 @@ void main() {
         nextView.xyz /= nextView.w;
         vec3 nextDir = normalize((_InvView * vec4(nextView.xyz, 0.0)).xyz);
         float footprint = t * acos(clamp(dot(rd, nextDir), -1.0, 1.0));
-        FragColor = vec4(shadeHit(pos, normal, -rd, footprint), 1.0);
+        vec3 shaded = shadeHit(pos, -rd, footprint);
+        if (_ShowLevels == 1) shaded *= levelTint(findBrick(pos, false).level);
+        FragColor = vec4(shaded, 1.0);
     } else {
         FragColor = texture(_MainTex, uv);
     }
