@@ -132,6 +132,12 @@ def lookup(scene, row, suffix):
     return (f"=IFERROR(INDEX('Raw Data'!$H:$H,MATCH(\"{scene} | \"&$A{row}&\" | {suffix}\",'Raw Data'!$A:$A,0)),\"\")")
 
 
+def lookup_vram(scene, row, suffix):
+    # memory deltas are GPU-wide and can read slightly below zero (noise); show them clamped at 0
+    inner = f"INDEX('Raw Data'!$H:$H,MATCH(\"{scene} | \"&$A{row}&\" | {suffix}\",'Raw Data'!$A:$A,0))"
+    return f"=IFERROR(MAX(0,{inner}),\"\")"
+
+
 for r in runs:
     meta, scene = r["meta"], r["scene"]
     poses = len(meta["poses"])
@@ -169,8 +175,8 @@ for r in runs:
         av = L(c_avg)
         ws.cell(row=row, column=c_speed, value=f"=IFERROR(${av}${base_row}/{av}{row},\"\")").number_format = '0.0"x"'
         ws.cell(row=row, column=c_bake, value=lookup(scene, row, "Bake (ms)")).number_format = "0.0"
-        ws.cell(row=row, column=c_vb, value=lookup(scene, row, "VRAM after bake delta (MiB)")).number_format = "#,##0.0"
-        ws.cell(row=row, column=c_vr, value=lookup(scene, row, "VRAM during render delta (MiB)")).number_format = "#,##0.0"
+        ws.cell(row=row, column=c_vb, value=lookup_vram(scene, row, "VRAM after bake delta (MiB)")).number_format = "#,##0.0"
+        ws.cell(row=row, column=c_vr, value=lookup_vram(scene, row, "VRAM during render delta (MiB)")).number_format = "#,##0.0"
         ws.cell(row=row, column=c_pool, value=lookup(scene, row, "Pool slots used")).number_format = "#,##0"
         ws.cell(row=row, column=c_drop, value=lookup(scene, row, "Dropped bricks")).number_format = "#,##0"
     style_body(ws, DETAIL_FIRST, last, 1, len(heads))
@@ -311,7 +317,8 @@ notes = [
     "Times are GPU timestamps around the raymarch pass only (per-frame dynamic re-baking of v6+ is outside it) and "
     "around Bake; values are means over all measured frames of all camera views.",
     "VRAM is the GL_NVX_gpu_memory_info used-memory delta against a reading taken with no raymarcher loaded; it is "
-    "GPU-wide, so small differences are noise.",
+    "GPU-wide, so small differences are noise. Readings below 0 (noise around a true value of 0, e.g. v0, which has no "
+    "volume) are shown as 0 in the tables and charts; Raw Data keeps the measured values.",
     "Same settings for every version that has them: brick pool size (v3+) and bake scratch budget (v6+), see Run "
     "Settings. The pool is allocated up front, so it is a fixed part of every sparse version's memory.",
     "v8 keeps its 4 LOD levels; its finest level covers the same box at the same voxel size as the other versions, "
