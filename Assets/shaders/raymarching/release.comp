@@ -17,11 +17,13 @@ uniform vec3 _BoxMin;
 uniform vec3 _BoxDim;
 uniform vec3 _PoolGridDim;
 uniform int BRICK_STORE;
+uniform vec3 _WrapOffset;
+uniform int _GridBricks;
 
 void main() {
     ivec3 i = ivec3(gl_GlobalInvocationID);
     if (any(greaterThanEqual(i, ivec3(_BoxDim)))) return;
-    ivec3 brick = ivec3(_BoxMin) + i;
+    ivec3 brick = wrapBrick(ivec3(_BoxMin) + i, ivec3(_WrapOffset), _GridBricks); // texel of this brick
 
     if (imageLoad(dirtyTex, brick).r < 0.5) return;
     vec4 lookup = imageLoad(lookupTex, brick);

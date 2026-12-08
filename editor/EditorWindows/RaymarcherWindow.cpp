@@ -1,6 +1,7 @@
 // RaymarcherWindow.cpp
 #include "RaymarcherWindow.h"
 #include "../../core/Raymarcher.h"
+#include <cmath>
 #include "imgui.h"
 #include "../Editor.h"
 
@@ -8,8 +9,9 @@ namespace editor::editorWindows {
     void RaymarcherWindow::OnEnable() {
         raymarcher = Editor::viewPort->GetRenderer()->GetRaymarcher();
         pendingRes = raymarcher->GetResolution().x;
-        pendingWorldMin = raymarcher->GetWorldMin().x;
-        pendingWorldMax = raymarcher->GetWorldMax().x;
+        pendingLevelCount = raymarcher->levelCount;
+        pendingLevelRatio = raymarcher->levelRatio;
+        pendingLevel0Size = raymarcher->level0Size;
         pendingBrickPoolDim = raymarcher->GetBrickPoolDim().x;
     }
 
@@ -20,15 +22,22 @@ namespace editor::editorWindows {
         }
 
         ImGui::SeparatorText("Volume");
-        ImGui::DragInt("Resolution", &pendingRes, 1.0f, 1, 4096);
-        ImGui::DragFloat("World Min", &pendingWorldMin, 0.1f);
-        ImGui::DragFloat("World Max", &pendingWorldMax, 0.1f);
+        ImGui::DragInt("Resolution", &pendingRes, 1.0f, 8, 4096);
+        ImGui::SetItemTooltip("Voxels per axis of every level's box (%d bricks)", (pendingRes + 7) / 8);
+        ImGui::SliderInt("LOD levels", &pendingLevelCount, 1, 8);
+        ImGui::DragFloat("Level 0 size", &pendingLevel0Size, 0.5f, 1.0f, 10000.0f, "%.1f");
+        ImGui::SetItemTooltip("World size of the finest box: voxel size = %.4f", pendingLevel0Size / static_cast<float>(pendingRes));
+        ImGui::DragFloat("Level ratio", &pendingLevelRatio, 0.01f, 1.1f, 8.0f, "%.2f");
+        ImGui::SetItemTooltip("Each level is this much coarser and bigger than the previous one. Coarsest box: %.0f units",
+                              pendingLevel0Size * std::pow(pendingLevelRatio, static_cast<float>(pendingLevelCount - 1)));
         ImGui::DragInt("Brick pool dimensions", &pendingBrickPoolDim, 0.1f, 1, 256);
         ImGui::SetItemTooltip("Pool size in bricks per axis; holds %d bricks", pendingBrickPoolDim * pendingBrickPoolDim * pendingBrickPoolDim);
 
         if (ImGui::Button("Apply Volume Settings")) {
             raymarcher->SetBrickPoolDim(glm::ivec3(pendingBrickPoolDim));
-            raymarcher->SetWorldBounds(glm::vec3(pendingWorldMin), glm::vec3(pendingWorldMax));
+            raymarcher->levelCount = pendingLevelCount;
+            raymarcher->levelRatio = pendingLevelRatio;
+            raymarcher->level0Size = pendingLevel0Size;
             raymarcher->EnsureVolumeSized(glm::ivec3(pendingRes));
             raymarcher->MarkDirty();
         }
@@ -45,7 +54,11 @@ namespace editor::editorWindows {
         ImGui::Checkbox("Auto-rebake on change", &raymarcher->autoRebake);
         ImGui::SetItemTooltip("Rebake only the bricks around primitives that moved, every frame");
         ImGui::DragInt("Max rebake chunks per frame", &raymarcher->maxRebakeChunksPerFrame, 0.1f, 0, 1000);
-        ImGui::SetItemTooltip("0 = unlimited. Chunks over the limit stay marked dirty and are rebaked in later frames");
+        ImGui::SetItemTooltip("Chunks of changed primitives per frame. 0 = unlimited: a moving object is always rebaked\n"
+                              "whole in the frame it moves. Chunks over the limit are rebaked in later frames");
+        ImGui::DragInt("Camera-follow bricks per frame", &raymarcher->followBricksPerFrame, 16.0f, 0, 1 << 20);
+        ImGui::SetItemTooltip("Bricks per frame for the slabs the LOD boxes move over while following the camera.\n"
+                              "Coarser levels cover those bricks until then. 0 = unlimited (hitches when a box moves)");
         if (ImGui::DragInt("Bake budget (MiB)", &raymarcher->bakeBudgetMiB, 1.0f, 8, 8192))
             raymarcher->ApplyBakeBudget();
         ImGui::SetItemTooltip("Scratch VRAM one chunk may use while baking; sets the chunk size");
@@ -103,6 +116,11 @@ namespace editor::editorWindows {
 
         ImGui::SliderInt("Force level", &raymarcher->forceLevel, -1, raymarcher->GetLevelCount() - 1);
         ImGui::Checkbox("Show levels", &raymarcher->showLevels);
+        ImGui::Checkbox("LODs follow camera", &raymarcher->followCamera);
+        ImGui::SetItemTooltip("Keep every level's box centered on the camera. Moving a box only rebakes the bricks that\n"
+                              "entered it (modulo addressing, nothing is copied). Needs auto-rebake");
+        ImGui::SliderInt("Follow step (bricks)", &raymarcher->followStepBricks, 1, 16);
+        ImGui::SetItemTooltip("A box moves once the camera is this many of the level's bricks off its snap point");
 
         ImGui::Checkbox("Enable 3D texture view", &raymarcher->debug3D);
 

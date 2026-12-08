@@ -20,6 +20,8 @@ uniform vec3 _BoxDim;
 uniform vec3 _FlagOrigin;
 uniform vec3 _PoolGridDim;
 uniform int BRICK_STORE;
+uniform vec3 _WrapOffset;
+uniform int _GridBricks;
 
 // out-of-range image loads return 0, so bricks at the edge of the flag volume simply count as "no seed"
 float isActive(ivec3 f) {
@@ -35,14 +37,15 @@ float isActive(ivec3 f) {
 void main() {
     ivec3 i = ivec3(gl_GlobalInvocationID);
     if (any(greaterThanEqual(i, ivec3(_BoxDim)))) return;
-    ivec3 brickIndex = ivec3(_BoxMin) + i;
+    ivec3 brickIndex = ivec3(_BoxMin) + i;                                     // box-relative, for brickFlags
+    ivec3 texel = wrapBrick(brickIndex, ivec3(_WrapOffset), _GridBricks);     // where the level stores it
 
-    if (imageLoad(dirtyTex, brickIndex).r < 0.5) return; // untouched brick keeps its slot and data
+    if (imageLoad(dirtyTex, texel).r < 0.5) return; // untouched brick keeps its slot and data
 
     if (isActive(brickIndex - ivec3(_FlagOrigin)) < 0.5) {
-        float brickSign = imageLoad(brickSignTex, brickIndex).r;
+        float brickSign = imageLoad(brickSignTex, texel).r;
         float w = (brickSign > 0.5) ? -1.0 : 0.0; // solid : empty
-        imageStore(lookupOut, brickIndex, vec4(0.0, 0.0, 0.0, w));
+        imageStore(lookupOut, texel, vec4(0.0, 0.0, 0.0, w));
         return;
     }
 
@@ -51,7 +54,7 @@ void main() {
     if (old <= 0) {
         atomicAdd(freeCount, 1);
         atomicAdd(droppedBricks, 1);
-        imageStore(lookupOut, brickIndex, vec4(0.0)); // pool full renders as empty
+        imageStore(lookupOut, texel, vec4(0.0)); // pool full renders as empty
         return;
     }
     uint slot = freeSlots[old - 1];
@@ -62,5 +65,5 @@ void main() {
         (int(slot) / poolGridDim.x) % poolGridDim.y,
         int(slot) / (poolGridDim.x * poolGridDim.y)
     );
-    imageStore(lookupOut, brickIndex, vec4(vec3(poolBrickCoord * BRICK_STORE), 1.0));
+    imageStore(lookupOut, texel, vec4(vec3(poolBrickCoord * BRICK_STORE), 1.0));
 }

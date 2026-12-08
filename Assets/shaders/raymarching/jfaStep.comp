@@ -2,6 +2,7 @@
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 
+// xyz = the nearest seed as an offset from the texel holding it (keeps RGBA16F precise in large chunks), w = valid
 layout(rgba16f, binding = 0) uniform readonly  image3D srcSeeds;
 layout(rgba16f, binding = 1) uniform writeonly image3D dstSeeds;
 
@@ -13,7 +14,7 @@ void main() {
     if (any(greaterThanEqual(texel, _Resolution))) return; // guard: dispatch may overshoot resolution
 
     vec4 best = imageLoad(srcSeeds, texel); // start with our own current best (may be invalid)
-    float bestDist = best.w > 0.5 ? distance(vec3(texel), best.xyz) : 1e20;
+    float bestDist = best.w > 0.5 ? length(best.xyz) : 1e20;
 
     for (int dz = -1; dz <= 1; dz++) {
         for (int dy = -1; dy <= 1; dy++) {
@@ -28,7 +29,8 @@ void main() {
                 vec4 candidate = imageLoad(srcSeeds, neighborTexel);
                 if (candidate.w < 0.5) continue; // neighbor has no valid seed yet, skip
 
-                float d = distance(vec3(texel), candidate.xyz); // IMPORTANT: distance calculated in texel space may be wrong if the world size/resolution isn't uniform on all axis
+                candidate.xyz += vec3(neighborTexel - texel); // re-base the neighbour's offset onto this texel
+                float d = length(candidate.xyz); // IMPORTANT: distance calculated in texel space may be wrong if the world size/resolution isn't uniform on all axis
                 if (d < bestDist) {
                     bestDist = d;
                     best = candidate;

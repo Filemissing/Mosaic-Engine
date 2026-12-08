@@ -30,7 +30,6 @@ namespace core {
 
         // Octree
         glm::ivec3 resolution{};
-        glm::vec3 worldMin{}, worldMax{};
 
         struct BrickBox {
             glm::ivec3 min{0}, max{-1};
@@ -38,18 +37,24 @@ namespace core {
         };
         struct OctreeLevel {
             float voxelSize = 0.0f;
-            glm::vec3 gridOrigin{0.0f};
+            glm::ivec3 originBrick{0};          // world brick (multiples of BrickSize() from world 0) of the box's min corner
+            glm::vec3 gridOrigin{0.0f};         // = originBrick * BrickSize(), world position of box voxel (0, 0, 0)
             int brickGridResolution = 0;
             gl::Texture3D brickSignTex;         // R8, brick grid, sign of the brick's origin, used to determine solid/empty when inactive
             gl::Texture3D lookupTex;            // RGBA32F, brick grid, xyz = this brick's origin in pool space, w = 1 active / 0 empty / -1 solid
             gl::Texture3D dirtyTex;             // R8, brick grid, 1 = brick still has to be rebaked
             glm::ivec3 chunkGridDim{1};   // chunks per axis
-            std::vector<BrickBox> chunkDirty;   // mirrors dirtyTex
+            std::vector<BrickBox> chunkDirty;      // mirrors dirtyTex: changed primitives, always rebaked in the frame they change
+            std::vector<BrickBox> chunkBackground; // also mirrors dirtyTex: bricks the box moved over, rebaked within followBricksPerFrame
 
             float BrickSize() const { return voxelSize * BRICK_CORE; }
             float GridSize() const { return BrickSize() * static_cast<float>(brickGridResolution); }
+            // the brick textures are addressed toroidally: box brick b lives at texel (b + WrapOffset()) % bricks
+            glm::ivec3 WrapOffset() const {
+                const glm::ivec3 n(brickGridResolution);
+                return ((originBrick % n) + n) % n;
+            }
         };
-        int treeLevelCount = 5;
         std::vector<OctreeLevel> treeLevels; // index 0 = finest
 
         // noise generation
@@ -83,7 +88,7 @@ namespace core {
         static constexpr int BRICK_STORE = BRICK_CORE + 1; // 9 — includes the apron sample
         static constexpr int HALO = 2 * BRICK_CORE;       // voxels of context around a chunk; also the distance truncation
 
-        glm::ivec3 brickPoolDim = glm::ivec3(128); // the dimensions of the brick pool
+        glm::ivec3 brickPoolDim = glm::ivec3(72); // the dimensions of the brick pool (72^3 = 373k bricks, ~1.1 GB), grows along z when full
 
         gl::StorageBuffer freeListBuffer{gl::ssbo::FreeList}; // SSBO binding 1: int freeCount, int droppedBricks, uint freeSlots[capacity]
 
@@ -93,6 +98,7 @@ namespace core {
         void EnsureBrickPoolSized();
         void EnsureLevelResourcesSized(OctreeLevel& level);
         void ResetFreeList();
+        void GrowBrickPool(); // called when bricks were dropped, keeps every baked brick
 
         // chunked bake (scratch, sized from the VRAM budget)
         ComputeShader* classifyShader = nullptr;
@@ -103,6 +109,7 @@ namespace core {
         ComputeShader* allocateShader = nullptr;
         ComputeShader* settleShader = nullptr;
         ComputeShader* seedFixShader = nullptr;
+        ComputeShader* evictShader = nullptr;
 
         int chunkBricks = 1;                     // bricks per chunk axis
         glm::ivec3 scratchDim{0};          // allocated scratch size in voxels
@@ -119,15 +126,27 @@ namespace core {
 
         void EnsureScratchSized();
         void RechunkLevel(OctreeLevel& level); // split a level into chunks of chunkBricks, keeps its pending dirty boxes
-        void Fill(gl::Texture3D& r8Tex, glm::ivec3 origin, glm::ivec3 dim, float value);
-        void StampDirty(OctreeLevel& level, glm::ivec3 brickMin, glm::ivec3 brickMax);
+        void Fill(gl::Texture3D& r8Tex, glm::ivec3 origin, glm::ivec3 dim, float value, const OctreeLevel* wrapLevel = nullptr);
+        void MarkChunksDirty(OctreeLevel& level, glm::ivec3 brickMin, glm::ivec3 brickMax, bool background = false); // CPU mirror only
+        void StampDirty(OctreeLevel& level, glm::ivec3 brickMin, glm::ivec3 brickMax, bool background = false);
         void StampDirtyWorld(const AABB& bounds);
         void BakeLevel(OctreeLevel& level); // full bake of one level: coarse pass, settle, then every flagged chunk
         void BakeChunkBox(OctreeLevel& level, const BrickBox& box);
-        int ProcessDirtyChunks(int maxChunks, glm::vec3 cameraPos);
+        int ProcessDirtyChunks(int maxChunks, int backgroundBricks, glm::vec3 cameraPos); // 0 = unlimited
         void SetCommonClassifyUniforms();
         void SetLevelUniforms(ComputeShader* shader, const OctreeLevel& level);
         void ReadBackFreeList();
+        // the UI stats read the free list header without stalling: it's copied into a small staging buffer behind a
+        // fence and read once the GPU got there
+        bool freeListStale = false;   // bricks were (re)allocated since the last stats update
+        gl::StorageBuffer freeListStaging{gl::ssbo::FreeList}; // never bound, only copied into and read back
+        GLsync freeListFence = nullptr;
+        void PollFreeListStats();
+
+        // camera following
+        glm::ivec3 FollowOrigin(const OctreeLevel& level, glm::vec3 cameraPos) const;
+        void FollowCamera(glm::vec3 cameraPos);
+        void MoveLevel(OctreeLevel& level, glm::ivec3 newOriginBrick); // evicts the bricks that left, queues the ones that entered
 
         // final output
         Material* marchMaterial;
@@ -138,6 +157,12 @@ namespace core {
         Model* quadModel;
 
     public:
+        // volume settings, applied by EnsureVolumeSized
+        int levelCount = 4;             // LOD levels, at most 8 (MAX_LEVELS in march.frag)
+        float levelRatio = 2.25f;       // each level's voxels, and so its box, are this much bigger than the previous level's
+        float level0Size = 128.0f;      // world size of the finest level's box, spanned by resolution voxels
+        glm::vec3 volumeCenter{0.0f};   // where the boxes sit while they don't follow the camera
+
         // general settings
         int maxSteps = 1024;             // empty bricks cost a step each: a diagonal ray at 1024^3 crosses ~380 of them
         float maxDist = 600.0f;
@@ -145,10 +170,11 @@ namespace core {
         float colorBlend = 1.0f;         // 0 = hard color cutoff between primitives, 1 = trilinear fade over one voxel
 
         // bake settings
-        int bakeBudgetMiB = 128;         // scratch VRAM a single chunk may use while baking
+        int bakeBudgetMiB = 1536;        // scratch VRAM a single chunk may use while baking (1536: one chunk covers a whole 48 brick level)
         float coarseMargin = 2.0f;       // >1 keeps the coarse skip safe for SDFs that aren't exact distances (terrain)
         bool autoRebake = true;          // rebake changed primitives (and full rebakes) automatically every frame
-        int maxRebakeChunksPerFrame = 4; // 0 = unlimited; leftover dirty chunks stay marked for later frames
+        int maxRebakeChunksPerFrame = 0; // chunks of changed primitives per frame, 0 = unlimited (a moving object never shows half rebaked)
+        int followBricksPerFrame = 2048; // bricks per frame for the slabs the camera-following boxes move over, 0 = unlimited
 
         // bake stats (read-only, for the UI)
         int lastChunksProcessed = 0;
@@ -185,6 +211,8 @@ namespace core {
         // debug settings
         int forceLevel = -1; // -1 = diabled/automatic
         bool showLevels = false;
+        bool followCamera = true;        // the level boxes stay centered on the camera (needs autoRebake to fill in new bricks)
+        int followStepBricks = 4;        // boxes move in steps of this many of their own bricks, bigger = fewer but larger rebakes
         bool debug3D = false;
         bool debug2D = false;
         int sliceZ = 0;
@@ -217,10 +245,7 @@ namespace core {
         void RenderDebugSlice(GLuint targetFbo, gl::Texture3D* textureToView);
         void RenderDebugTexture(GLuint targetFbo, gl::Texture2D* textureToView);
 
-        void SetWorldBounds(glm::vec3 min, glm::vec3 max);
-        int GetLevelCount() const { return treeLevelCount; };
-        glm::vec3 GetWorldMin() {return worldMin; }
-        glm::vec3 GetWorldMax() {return worldMax; }
+        int GetLevelCount() const { return static_cast<int>(treeLevels.size()); }
         void MarkDirty() {dirty = true;}
         bool IsDirty() const { return dirty; }
 

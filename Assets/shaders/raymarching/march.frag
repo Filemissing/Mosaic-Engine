@@ -30,6 +30,7 @@ uniform int   _LevelCount;
 uniform vec3  _LevelGridOrigin[MAX_LEVELS];  // world position of grid voxel (0, 0, 0)
 uniform float _LevelVoxelSize[MAX_LEVELS];   // world size of one voxel
 uniform int   _LevelGridBricks[MAX_LEVELS];  // bricks per axis
+uniform vec3  _LevelWrapOffset[MAX_LEVELS];  // box origin in world bricks, modulo the bricks per axis (see lookup.glsl)
 // one lookup texture per level, GLSL 4.3 can't index a sampler array per pixel
 uniform sampler3D _LookupTex0, _LookupTex1, _LookupTex2, _LookupTex3,
 _LookupTex4, _LookupTex5, _LookupTex6, _LookupTex7;
@@ -96,33 +97,47 @@ struct BrickSample {
     vec4 lookup;        // that brick's lookup entry: xyz = pool origin, w = 1 data / 0 empty / -1 solid
 };
 
-BrickSample findBrick(vec3 p) {
-    int level = _LevelCount - 1; // the coarsest level covers the most, so it answers when nothing finer does
-    if (_ForceLevel >= 0) {
-        level = min(_ForceLevel, _LevelCount - 1);
-    } else {
-        // from fine to coarse: the first level whose box contains p wins
-        for (int candidate = 0; candidate < _LevelCount - 1; candidate++) {
-            vec3 voxel = (p - _LevelGridOrigin[candidate]) / _LevelVoxelSize[candidate];
-            float gridVoxels = float(_LevelGridBricks[candidate] * BRICK_CORE);
-            // stay one brick away from the box edge: the bake had no halo there, so distances near the edge are worse
-            float margin = float(BRICK_CORE);
-            if (all(greaterThanEqual(voxel, vec3(margin))) && all(lessThan(voxel, vec3(gridVoxels - margin)))) {
-                level = candidate;
-                break;
-            }
-        }
-    }
-
+// One level's answer for p: its brick (clamped into the box) and that brick's lookup entry, fetched wrapped.
+BrickSample sampleLevel(int level, vec3 p) {
     BrickSample s;
     s.level = level;
     s.voxel = (p - _LevelGridOrigin[level]) / _LevelVoxelSize[level];
     s.brickIndexF = clamp(floor(s.voxel / float(BRICK_CORE)), vec3(0.0), vec3(float(_LevelGridBricks[level]) - 1.0));
-    s.lookup = fetchLookup(level, ivec3(s.brickIndexF));
+    s.lookup = fetchLookup(level, wrapBrick(ivec3(s.brickIndexF), ivec3(_LevelWrapOffset[level]), _LevelGridBricks[level]));
+    return s;
+}
+
+// solidFallback: let a solid brick fall back to the coarser level too. Only the march wants that (see below); the
+// normal and shading samples must not, a coarser level's distance mixed into a gradient bumps thin shapes.
+BrickSample findBrick(vec3 p, bool solidFallback) {
+    if (_ForceLevel >= 0) {
+        BrickSample s = sampleLevel(min(_ForceLevel, _LevelCount - 1), p);
+        if (lookupIsPending(s.lookup)) s.lookup = vec4(0.0); // not baked yet, show it as empty
+        return s;
+    }
+
+    // from fine to coarse: the first level whose box contains p and that has baked the brick there wins
+    for (int candidate = 0; candidate < _LevelCount - 1; candidate++) {
+        vec3 voxel = (p - _LevelGridOrigin[candidate]) / _LevelVoxelSize[candidate];
+        float gridVoxels = float(_LevelGridBricks[candidate] * BRICK_CORE);
+        // stay one brick away from the box edge: the bake had no halo there, so distances near the edge are worse
+        float margin = float(BRICK_CORE);
+        if (all(greaterThanEqual(voxel, vec3(margin))) && all(lessThan(voxel, vec3(gridVoxels - margin)))) {
+            BrickSample s = sampleLevel(candidate, p);
+            // pending: the box just moved here. Solid: a ray only reaches a solid brick without crossing a surface
+            // brick first while a box move is half rebaked, drawing the solid brick would give a flat wall there.
+            // Both fall back to the coarser level; deep inside the terrain that one is solid too.
+            if (!lookupIsPending(s.lookup) && (!solidFallback || s.lookup.w > -0.5)) return s;
+        }
+    }
+
+    // the coarsest level covers the most, so it answers when nothing finer does
+    BrickSample s = sampleLevel(_LevelCount - 1, p);
+    if (lookupIsPending(s.lookup)) s.lookup = vec4(0.0);
     return s;
 }
 float sampleVolumeRaw(vec3 p, float fallback) {
-    BrickSample s = findBrick(p);
+    BrickSample s = findBrick(p, false);
     if (s.lookup.w < 0.5) return fallback; // no data here — assume "same as center", contributes ~0 to the gradient
 
     vec3 localOffset = clamp(s.voxel - s.brickIndexF * float(BRICK_CORE), 0.0, float(BRICK_STORE - 1));
@@ -144,7 +159,7 @@ vec3 calcNormal(vec3 p, float e) {
 float sampleVolumeWithSkip(vec3 p, vec3 rd, out float skipDist) {
     skipDist = 0.0;
 
-    BrickSample s = findBrick(p);
+    BrickSample s = findBrick(p, true);
 
     if (s.lookup.w >= 0.5) {
         vec3 localOffset = clamp(s.voxel - s.brickIndexF * float(BRICK_CORE), 0.0, float(BRICK_STORE - 1));
@@ -413,7 +428,7 @@ SurfaceInput makeInput(vec3 pos, vec3 normal, vec3 viewDir, float footprint, int
 // Shades a hit: the 8 voxel IDs around it give weights per primitive (Color Blend controls how hard the boundary is);
 // the two heaviest primitives are shaded with their own material and blended.
 vec3 shadeHit(vec3 pos, vec3 viewDir, float footprint) {
-    BrickSample s = findBrick(pos);
+    BrickSample s = findBrick(pos, false);
     vec3 normal = calcNormal(pos, _LevelVoxelSize[s.level]);
 
     int primA = -1, primB = -1;
@@ -536,7 +551,7 @@ void main() {
         vec3 nextDir = normalize((_InvView * vec4(nextView.xyz, 0.0)).xyz);
         float footprint = t * acos(clamp(dot(rd, nextDir), -1.0, 1.0));
         vec3 shaded = shadeHit(pos, -rd, footprint);
-        if (_ShowLevels == 1) shaded *= levelTint(findBrick(pos).level);
+        if (_ShowLevels == 1) shaded *= levelTint(findBrick(pos, false).level);
         FragColor = vec4(shaded, 1.0);
     } else {
         FragColor = texture(_MainTex, uv);

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 
 #include "../editor/Editor.h"
 #include "../editor/EditorWindows/BenchmarkTool.h"
@@ -56,13 +57,13 @@ namespace core {
         allocateShader = new ComputeShader("Assets/shaders/raymarching/allocate.comp");
         settleShader = new ComputeShader("Assets/shaders/raymarching/settle.comp");
         seedFixShader = new ComputeShader("Assets/shaders/raymarching/seedFix.comp");
+        evictShader = new ComputeShader("Assets/shaders/raymarching/evict.comp");
 
         std::vector<Mesh> meshes = std::vector<Mesh>();
         meshes.push_back(Mesh::generateQuad());
         quadModel = new Model(std::move(meshes));
 
-        SetWorldBounds(glm::vec3(-100), glm::vec3(100));
-        EnsureVolumeSized(glm::ivec3(1024));
+        EnsureVolumeSized(glm::ivec3(640));
     }
     Raymarcher::~Raymarcher() {
         glDeleteQueries(2, m_timeQuery);
@@ -85,6 +86,8 @@ namespace core {
         delete allocateShader;
         delete settleShader;
         delete seedFixShader;
+        delete evictShader;
+        if (freeListFence) glDeleteSync(freeListFence);
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -94,18 +97,21 @@ namespace core {
         resolution = newResolution;
 
         treeLevels.clear();
-        treeLevels.resize(treeLevelCount);
+        levelCount = std::clamp(levelCount, 1, 8); // march.frag has MAX_LEVELS = 8 lookup samplers
+        levelRatio = std::max(levelRatio, 1.1f);
+        treeLevels.resize(levelCount);
 
-        const float finestVoxelSize = (worldMax.x - worldMin.x) / static_cast<float>(resolution.x);
+        const float finestVoxelSize = level0Size / static_cast<float>(resolution.x);
         const int finestGridBricks = (resolution.x + BRICK_CORE - 1) / BRICK_CORE;
 
-        for (int levelIndex = 0; levelIndex < treeLevelCount; levelIndex++) {
+        for (int levelIndex = 0; levelIndex < levelCount; levelIndex++) {
             OctreeLevel& level = treeLevels[levelIndex];
-            const int scale = 1 << levelIndex;                         // 1, 2, 4, 8, ...
-            const glm::vec3 center = 0.5f * (worldMin + worldMax);
-            level.voxelSize = finestVoxelSize * static_cast<float>(scale);
-            level.brickGridResolution = finestGridBricks; // each level has the same amount of bricks, just double the size
-            level.gridOrigin = center - glm::vec3(0.5f * level.GridSize()); // GridSize() = bricks * BRICK_CORE * voxelSize
+            const glm::vec3 center = volumeCenter;
+            level.voxelSize = finestVoxelSize * std::pow(levelRatio, static_cast<float>(levelIndex)); // 1, r, r^2, ...
+            level.brickGridResolution = finestGridBricks; // each level has the same amount of bricks, just levelRatio times bigger
+            // the box sits on the level's brick lattice (anchored at world 0), so following the camera moves it in whole bricks
+            level.originBrick = glm::ivec3(glm::floor(center / level.BrickSize())) - level.brickGridResolution / 2;
+            level.gridOrigin = glm::vec3(level.originBrick) * level.BrickSize();
             EnsureLevelResourcesSized(level);
         }
         EnsureBrickPoolSized();
@@ -137,6 +143,50 @@ namespace core {
         level.brickSignTex = gl::Texture3D(gridBricks, gl::formats::R8,      GL_NEAREST, zeroBytes.data());
         level.dirtyTex     = gl::Texture3D(gridBricks, gl::formats::R8,      GL_NEAREST, zeroBytes.data());
     }
+    // Makes the pool bigger without losing anything: it only grows along z, so every slot keeps its pool coordinate
+    // (x fastest, z slowest), the old texels are copied over and the free list gets the new slots. The bricks that
+    // were dropped are unknown, so every level is rebaked in the background.
+    void Raymarcher::GrowBrickPool() {
+        const int maxZ = 2048 / BRICK_STORE; // GL_MAX_3D_TEXTURE_SIZE is at least 2048
+        glm::ivec3 newDim = brickPoolDim;
+        newDim.z = std::min(maxZ, brickPoolDim.z + std::max(brickPoolDim.z / 4, 8));
+        if (newDim.z == brickPoolDim.z) return; // as big as it gets, the UI keeps showing the dropped bricks
+
+        if (freeListFence) { glDeleteSync(freeListFence); freeListFence = nullptr; } // would report the old drops
+        freeListStale = false;
+
+        const int oldCapacity = GetPoolCapacity();
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+        const std::vector<GLuint> oldList = freeListBuffer.Read<GLuint>(2 + oldCapacity);
+        const int freeCount = static_cast<int>(oldList[0]);
+
+        const glm::ivec3 oldTexels = brickPoolDim * BRICK_STORE;
+        gl::Texture3D newPool(newDim * BRICK_STORE, gl::formats::R16F, GL_LINEAR);
+        gl::Texture3D newIds(newDim * BRICK_STORE, gl::formats::R16UI, GL_NEAREST);
+        glCopyImageSubData(brickPoolTex.Id(), GL_TEXTURE_3D, 0, 0, 0, 0, newPool.Id(), GL_TEXTURE_3D, 0, 0, 0, 0,
+                           oldTexels.x, oldTexels.y, oldTexels.z);
+        glCopyImageSubData(brickIdTex.Id(), GL_TEXTURE_3D, 0, 0, 0, 0, newIds.Id(), GL_TEXTURE_3D, 0, 0, 0, 0,
+                           oldTexels.x, oldTexels.y, oldTexels.z);
+        brickPoolTex = std::move(newPool);
+        brickIdTex = std::move(newIds);
+        brickPoolDim = newDim;
+
+        const int newCapacity = GetPoolCapacity();
+        std::vector<GLuint> list(2 + newCapacity);
+        int count = 0;
+        for (int slot = newCapacity - 1; slot >= oldCapacity; slot--) list[2 + count++] = static_cast<GLuint>(slot);
+        for (int i = 0; i < freeCount; i++) list[2 + count++] = oldList[2 + i];
+        list[0] = static_cast<GLuint>(count);
+        list[1] = 0; // droppedBricks
+        freeListBuffer.Upload(list);
+        poolSlotsUsed = newCapacity - count;
+        droppedBricks = 0;
+
+        for (OctreeLevel& level : treeLevels)
+            StampDirty(level, glm::ivec3(0), glm::ivec3(level.brickGridResolution - 1), true);
+        std::cout << "Brick pool full: grew to " << newDim.x << "x" << newDim.y << "x" << newDim.z << " bricks" << std::endl;
+    }
+
     void Raymarcher::ResetFreeList() {
         const int capacity = GetPoolCapacity();
         std::vector<GLuint> data(2 + capacity);
@@ -182,26 +232,17 @@ namespace core {
 
     // Splits one level into chunks of chunkBricks bricks per axis and moves its pending dirty boxes over.
     void Raymarcher::RechunkLevel(OctreeLevel& level) {
-        std::vector<BrickBox> pending;
+        std::vector<BrickBox> pending, pendingBackground;
         for (const auto& box : level.chunkDirty) if (!box.Empty()) pending.push_back(box);
+        for (const auto& box : level.chunkBackground) if (!box.Empty()) pendingBackground.push_back(box);
 
         level.chunkGridDim = (glm::ivec3(level.brickGridResolution) + glm::ivec3(chunkBricks - 1)) / chunkBricks;
 
         level.chunkDirty.assign(static_cast<size_t>(level.chunkGridDim.x) * level.chunkGridDim.y * level.chunkGridDim.z, BrickBox{});
-        for (const auto& box : pending) {
-            // CPU side only, the GPU bits are already set
-            glm::ivec3 c0 = box.min / chunkBricks, c1 = box.max / chunkBricks;
-            for (int z = c0.z; z <= c1.z; z++)
-            for (int y = c0.y; y <= c1.y; y++)
-            for (int x = c0.x; x <= c1.x; x++) {
-                glm::ivec3 c(x, y, z);
-                glm::ivec3 lo = glm::max(box.min, c * chunkBricks);
-                glm::ivec3 hi = glm::min(box.max, glm::min(c * chunkBricks + chunkBricks - 1, level.brickGridResolution - 1));
-                BrickBox& d = level.chunkDirty[x + y * level.chunkGridDim.x + z * level.chunkGridDim.x * level.chunkGridDim.y];
-                if (d.Empty()) { d.min = lo; d.max = hi; }
-                else { d.min = glm::min(d.min, lo); d.max = glm::max(d.max, hi); }
-            }
-        }
+        level.chunkBackground.assign(level.chunkDirty.size(), BrickBox{});
+        // CPU side only, the GPU bits are already set
+        for (const auto& box : pending) MarkChunksDirty(level, box.min, box.max);
+        for (const auto& box : pendingBackground) MarkChunksDirty(level, box.min, box.max, true);
     }
     void Raymarcher::EnsureScratchSized() {
         glm::ivec3 dim = glm::min(glm::ivec3(chunkBricks * BRICK_CORE + 2 * HALO), glm::ivec3(treeLevels[0].brickGridResolution * BRICK_CORE));
@@ -276,23 +317,29 @@ namespace core {
     // ---------------------------------------------------------------------------------------------------------
     // dirty tracking
     // ---------------------------------------------------------------------------------------------------------
-    void Raymarcher::Fill(gl::Texture3D& r8Tex, glm::ivec3 origin, glm::ivec3 dim, float value) {
+    // wrapLevel: the texture is one of that level's brick grids, origin is a box-relative brick and gets wrapped
+    void Raymarcher::Fill(gl::Texture3D& r8Tex, glm::ivec3 origin, glm::ivec3 dim, float value, const OctreeLevel* wrapLevel) {
         fillShader->SetVec3("_Origin", glm::vec3(origin));
         fillShader->SetVec3("_Dim", glm::vec3(dim));
         fillShader->SetFloat("_Value", value);
+        fillShader->SetVec3("_WrapOffset", wrapLevel ? glm::vec3(wrapLevel->WrapOffset()) : glm::vec3(0.0f));
+        fillShader->SetInt("_WrapSize", wrapLevel ? wrapLevel->brickGridResolution : 0);
         r8Tex.BindImage(0, GL_WRITE_ONLY);
         fillShader->Bind();
         glm::ivec3 g = Groups(dim);
         fillShader->Dispatch(g.x, g.y, g.z);
     }
-    void Raymarcher::StampDirty(OctreeLevel& level, glm::ivec3 brickMin, glm::ivec3 brickMax) {
+    void Raymarcher::StampDirty(OctreeLevel& level, glm::ivec3 brickMin, glm::ivec3 brickMax, bool background) {
         brickMin = glm::max(brickMin, glm::ivec3(0));
         brickMax = glm::min(brickMax, level.brickGridResolution - 1);
         if (glm::any(glm::lessThan(brickMax, brickMin))) return; // outside the volume
 
-        Fill(level.dirtyTex, brickMin, brickMax - brickMin + 1, 1.0f);
-
-        // mirror on the CPU, per chunk, so finding work never needs a readback
+        Fill(level.dirtyTex, brickMin, brickMax - brickMin + 1, 1.0f, &level);
+        MarkChunksDirty(level, brickMin, brickMax, background);
+    }
+    // mirror of the dirty bits on the CPU, per chunk, so finding work never needs a readback (box already clipped)
+    void Raymarcher::MarkChunksDirty(OctreeLevel& level, glm::ivec3 brickMin, glm::ivec3 brickMax, bool background) {
+        std::vector<BrickBox>& boxes = background ? level.chunkBackground : level.chunkDirty;
         glm::ivec3 c0 = brickMin / chunkBricks, c1 = brickMax / chunkBricks;
         for (int z = c0.z; z <= c1.z; z++)
         for (int y = c0.y; y <= c1.y; y++)
@@ -300,7 +347,7 @@ namespace core {
             glm::ivec3 c(x, y, z);
             glm::ivec3 lo = glm::max(brickMin, c * chunkBricks);
             glm::ivec3 hi = glm::min(brickMax, c * chunkBricks + chunkBricks - 1);
-            BrickBox& d = level.chunkDirty[x + y * level.chunkGridDim.x + z * level.chunkGridDim.x * level.chunkGridDim.y];
+            BrickBox& d = boxes[x + y * level.chunkGridDim.x + z * level.chunkGridDim.x * level.chunkGridDim.y];
             if (d.Empty()) { d.min = lo; d.max = hi; }
             else { d.min = glm::min(d.min, lo); d.max = glm::max(d.max, hi); }
         }
@@ -325,6 +372,7 @@ namespace core {
         shader->SetVec3("_GridOrigin", level.gridOrigin);
         shader->SetFloat("_VoxelSize", level.voxelSize);
         shader->SetInt("_GridBricks", level.brickGridResolution);
+        shader->SetVec3("_WrapOffset", glm::vec3(level.WrapOffset()));
     }
     void Raymarcher::SetCommonClassifyUniforms() {
         classifyShader->SetInt("_Octaves", octaves);
@@ -432,6 +480,7 @@ namespace core {
         releaseShader->SetVec3("_BoxDim", glm::vec3(boxDim));
         releaseShader->SetVec3("_PoolGridDim", glm::vec3(brickPoolDim));
         releaseShader->SetInt("BRICK_STORE", BRICK_STORE);
+        SetLevelUniforms(releaseShader, level);
         releaseShader->Bind();
         level.dirtyTex.BindImage(0, GL_READ_ONLY);
         level.lookupTex.BindImage(1, GL_READ_ONLY);
@@ -444,6 +493,7 @@ namespace core {
         allocateShader->SetVec3("_FlagOrigin", glm::vec3(flagOrigin));
         allocateShader->SetVec3("_PoolGridDim", glm::vec3(brickPoolDim));
         allocateShader->SetInt("BRICK_STORE", BRICK_STORE);
+        SetLevelUniforms(allocateShader, level);
         allocateShader->Bind();
         brickFlagsTex.BindImage(0, GL_READ_ONLY);
         level.lookupTex.BindImage(1, GL_WRITE_ONLY);
@@ -472,53 +522,121 @@ namespace core {
         jfaFinalizeShader->Dispatch(fg.x, fg.y, fg.z);
 
         // these bricks are done
-        Fill(level.dirtyTex, box.min, boxDim, 0.0f);
+        Fill(level.dirtyTex, box.min, boxDim, 0.0f, &level);
         glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
     }
 
-    int Raymarcher::ProcessDirtyChunks(int maxChunks, glm::vec3 cameraPos) {
+    // Two kinds of work. Chunks of changed primitives are all rebaked now (up to maxChunks), so a moving object never
+    // shows half of its old and half of its new state. Bricks a camera-following box moved over are background work:
+    // the coarser levels cover them meanwhile, so they're rebaked nearest first within backgroundBricks per frame,
+    // a box that doesn't fit is cut into slices along its longest axis to keep every frame equally cheap.
+    int Raymarcher::ProcessDirtyChunks(int maxChunks, int backgroundBricks, glm::vec3 cameraPos) {
         struct DirtyChunk {
             int levelIndex;
             int chunkIndex;
+            bool background;
         };
-        std::vector<DirtyChunk> work;
+        auto boxOf = [&](const DirtyChunk& chunk) -> BrickBox& {
+            OctreeLevel& level = treeLevels[chunk.levelIndex];
+            return chunk.background ? level.chunkBackground[chunk.chunkIndex] : level.chunkDirty[chunk.chunkIndex];
+        };
+        auto distance2 = [&](const DirtyChunk& chunk) {
+            const OctreeLevel& level = treeLevels[chunk.levelIndex];
+            const BrickBox& box = boxOf(chunk);
+            glm::vec3 centerVoxel = glm::vec3(box.min + box.max + 1) * (0.5f * BRICK_CORE);
+            glm::vec3 d = level.gridOrigin + centerVoxel * level.voxelSize - cameraPos;
+            return glm::dot(d, d);
+        };
+        auto nearestFirst = [&](std::vector<DirtyChunk>& chunks) {
+            std::sort(chunks.begin(), chunks.end(), [&](const DirtyChunk& a, const DirtyChunk& b) { return distance2(a) < distance2(b); });
+        };
 
-        for (int i = 0; i < treeLevels.size(); i++) {
-            auto& level = treeLevels[i];
-            for (int l = 0; l < static_cast<int>(level.chunkDirty.size()); l++) {
-                if (!level.chunkDirty[l].Empty()) {
-                    work.push_back(DirtyChunk{i, l});
-                }
+        std::vector<DirtyChunk> urgent, background;
+        for (int i = 0; i < static_cast<int>(treeLevels.size()); i++) {
+            const OctreeLevel& level = treeLevels[i];
+            for (int c = 0; c < static_cast<int>(level.chunkDirty.size()); c++) {
+                if (!level.chunkDirty[c].Empty()) urgent.push_back(DirtyChunk{i, c, false});
+                if (!level.chunkBackground[c].Empty()) background.push_back(DirtyChunk{i, c, true});
             }
         }
 
+        int processed = 0;
 
-        if (maxChunks > 0 && static_cast<int>(work.size()) > maxChunks) {
-            // nearest chunks first; the rest keep their marks (GPU bits and CPU boxes) for later frames
-            auto distance2 = [&](const DirtyChunk& chunk) {
-                const auto& level = treeLevels[chunk.levelIndex];
-                glm::vec3 centerVoxel = glm::vec3(level.chunkDirty[chunk.chunkIndex].min + level.chunkDirty[chunk.chunkIndex].max + 1) * (0.5f * BRICK_CORE);
-                glm::vec3 d = level.gridOrigin + centerVoxel * level.voxelSize - cameraPos;
-                return glm::dot(d, d);
-            };
-            std::sort(work.begin(), work.end(), [&](DirtyChunk& a, DirtyChunk& b) { return distance2(a) < distance2(b); });
-            work.resize(maxChunks);
+        // ---- changed primitives ----
+        if (maxChunks > 0 && static_cast<int>(urgent.size()) > maxChunks) {
+            nearestFirst(urgent); // the rest keep their marks (GPU bits and CPU boxes) for later frames
+            urgent.resize(maxChunks);
+        }
+        for (const DirtyChunk& chunk : urgent) {
+            BrickBox& box = boxOf(chunk);
+            BakeChunkBox(treeLevels[chunk.levelIndex], box);
+            box = BrickBox{};
+            processed++;
         }
 
-        for (auto& chunk : work) {
-            auto& level = treeLevels[chunk.levelIndex];
-            BakeChunkBox(level, level.chunkDirty[chunk.chunkIndex]);
-            level.chunkDirty[chunk.chunkIndex] = BrickBox{};
+        // ---- box moves: coarsest level first, so the level every other one falls back to is complete again quickly,
+        // flying fast then costs detail but never leaves holes; nearest first within a level ----
+        std::sort(background.begin(), background.end(), [&](const DirtyChunk& a, const DirtyChunk& b) {
+            if (a.levelIndex != b.levelIndex) return a.levelIndex > b.levelIndex;
+            return distance2(a) < distance2(b);
+        });
+        long long budget = backgroundBricks > 0 ? backgroundBricks : std::numeric_limits<long long>::max();
+        for (const DirtyChunk& chunk : background) {
+            if (budget <= 0) break;
+            BrickBox& box = boxOf(chunk);
+            const glm::ivec3 dim = box.max - box.min + 1;
+            const long long volume = static_cast<long long>(dim.x) * dim.y * dim.z;
+            if (volume <= budget) {
+                BakeChunkBox(treeLevels[chunk.levelIndex], box);
+                box = BrickBox{};
+                budget -= volume;
+            } else {
+                const int axis = (dim.x >= dim.y && dim.x >= dim.z) ? 0 : (dim.y >= dim.z ? 1 : 2);
+                const long long layerBricks = volume / dim[axis];
+                const int layers = static_cast<int>(std::max<long long>(1, budget / layerBricks)); // < dim[axis] here
+                BrickBox slice = box;
+                slice.max[axis] = box.min[axis] + layers - 1;
+                BakeChunkBox(treeLevels[chunk.levelIndex], slice);
+                box.min[axis] += layers; // the rest stays marked for the next frames
+                budget -= layers * layerBricks;
+            }
+            processed++;
         }
 
         pendingDirtyChunks = 0;
-        for (const auto& level : treeLevels)
-            for (const auto& box : level.chunkDirty)
-                if (!box.Empty()) pendingDirtyChunks++;
+        for (const auto& level : treeLevels) {
+            for (const auto& box : level.chunkDirty) if (!box.Empty()) pendingDirtyChunks++;
+            for (const auto& box : level.chunkBackground) if (!box.Empty()) pendingDirtyChunks++;
+        }
 
-        lastChunksProcessed = static_cast<int>(work.size());
-        if (!work.empty()) ReadBackFreeList();
+        lastChunksProcessed = processed;
+        // the free list header is only needed for the UI stats: reading it back waits for the GPU to finish every
+        // bake of this frame, so UpdateDynamic refreshes it every few frames instead of after every batch
+        if (processed > 0) freeListStale = true;
         return lastChunksProcessed;
+    }
+
+    // Non-blocking version of ReadBackFreeList for every frame: a direct read waits until the GPU finished every
+    // frame queued so far (a hitch of a few frames), so the header goes through a staging buffer and a fence.
+    void Raymarcher::PollFreeListStats() {
+        if (freeListFence) {
+            const GLenum state = glClientWaitSync(freeListFence, 0, 0);
+            if (state != GL_ALREADY_SIGNALED && state != GL_CONDITION_SATISFIED) return; // the GPU isn't there yet
+            glDeleteSync(freeListFence);
+            freeListFence = nullptr;
+            const std::vector<GLint> header = freeListStaging.Read<GLint>(2); // nothing writes it anymore: no wait
+            poolSlotsUsed = GetPoolCapacity() - header[0];
+            droppedBricks = header[1];
+        }
+        if (!freeListStale) return;
+        freeListStale = false;
+
+        if (freeListStaging.SizeBytes() < 2 * sizeof(GLint)) freeListStaging.Allocate(2 * sizeof(GLint));
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT); // the copy has to see the shaders' atomics
+        glBindBuffer(GL_COPY_READ_BUFFER, freeListBuffer.Id());
+        glBindBuffer(GL_COPY_WRITE_BUFFER, freeListStaging.Id());
+        glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, 2 * sizeof(GLint));
+        freeListFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     }
 
     void Raymarcher::ReadBackFreeList() {
@@ -550,6 +668,7 @@ namespace core {
         ResetFreeList();
         for (OctreeLevel& level : treeLevels) {
             level.chunkDirty.assign(level.chunkDirty.size(), BrickBox{});
+            level.chunkBackground.assign(level.chunkBackground.size(), BrickBox{});
         }
         for (OctreeLevel& level : treeLevels) {
             BakeLevel(level);
@@ -577,7 +696,7 @@ namespace core {
         const glm::ivec3 gridBricks(level.brickGridResolution);
         const glm::ivec3& chunkGridDim = level.chunkGridDim;
 
-        Fill(level.dirtyTex, glm::ivec3(0), gridBricks, 1.0f);
+        Fill(level.dirtyTex, glm::ivec3(0), gridBricks, 1.0f, &level);
         std::vector<GLuint> zeros(level.chunkDirty.size(), 0);
         chunkFlagsBuffer.Write(zeros);
         chunkFlagsBuffer.Bind();
@@ -601,7 +720,7 @@ namespace core {
         classifyShader->Dispatch(g.x, g.y, g.z);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        settleShader->SetInt("_GridBricks", gridBricks.x);
+        SetLevelUniforms(settleShader, level);
         settleShader->SetInt("_ChunkBricks", chunkBricks);
         settleShader->SetVec3("_ChunkGridDim", glm::vec3(chunkGridDim));
         level.brickSignTex.BindImage(0, GL_READ_ONLY);
@@ -629,7 +748,83 @@ namespace core {
         }
 
         // ---- chunk pipeline for every flagged chunk, no per-frame limit ----
-        ProcessDirtyChunks(0, glm::vec3(0));
+        ProcessDirtyChunks(0, 0, glm::vec3(0));
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // camera following
+    // ---------------------------------------------------------------------------------------------------------
+    // The box corner that centers a level on the camera, snapped to steps of followStepBricks of the level's bricks.
+    glm::ivec3 Raymarcher::FollowOrigin(const OctreeLevel& level, glm::vec3 cameraPos) const {
+        const float step = level.BrickSize() * static_cast<float>(std::max(followStepBricks, 1));
+        const glm::ivec3 cameraStep = glm::ivec3(glm::floor(cameraPos / step));
+        return cameraStep * std::max(followStepBricks, 1) - level.brickGridResolution / 2;
+    }
+
+    void Raymarcher::FollowCamera(glm::vec3 cameraPos) {
+        for (OctreeLevel& level : treeLevels) {
+            const glm::ivec3 target = FollowOrigin(level, cameraPos);
+            if (target != level.originBrick) MoveLevel(level, target);
+        }
+    }
+
+    // Moves a level's box without copying anything: with toroidal addressing every brick that stays keeps its texel,
+    // and each brick that left hands its texel to the brick that entered on the opposite side. Those texels give
+    // their pool slot back and turn pending (rays use the next coarser level there) until the chunk pipeline
+    // rebakes them.
+    void Raymarcher::MoveLevel(OctreeLevel& level, glm::ivec3 newOriginBrick) {
+        const int n = level.brickGridResolution;
+        const glm::ivec3 delta = newOriginBrick - level.originBrick;
+
+        // ---- GPU: free the slots of the texels whose brick changed and mark them pending ----
+        evictShader->SetVec3("_OldOrigin", glm::vec3(level.originBrick));
+        evictShader->SetVec3("_NewOrigin", glm::vec3(newOriginBrick));
+        evictShader->SetVec3("_OldWrap", glm::vec3(level.WrapOffset()));
+        evictShader->SetVec3("_NewWrap", glm::vec3(((newOriginBrick % n) + n) % n)); // C++ % is defined for negatives
+        evictShader->SetVec3("_PoolGridDim", glm::vec3(brickPoolDim));
+        evictShader->SetInt("_GridBricks", n);
+        evictShader->SetInt("BRICK_STORE", BRICK_STORE);
+        evictShader->Bind();
+        level.lookupTex.BindImage(0, GL_READ_WRITE);
+        freeListBuffer.Bind();
+        glm::ivec3 g = Groups(glm::ivec3(n));
+        evictShader->Dispatch(g.x, g.y, g.z);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+
+        // ---- CPU: pending dirty boxes are box-relative, shift them into the new box (bricks that left are dropped) ----
+        auto shiftBoxes = [&](std::vector<BrickBox>& boxes) {
+            std::vector<BrickBox> shiftedBoxes;
+            for (const BrickBox& box : boxes) {
+                if (box.Empty()) continue;
+                BrickBox shifted;
+                shifted.min = glm::max(box.min - delta, glm::ivec3(0));
+                shifted.max = glm::min(box.max - delta, glm::ivec3(n - 1));
+                if (glm::all(glm::lessThanEqual(shifted.min, shifted.max))) shiftedBoxes.push_back(shifted);
+            }
+            boxes.assign(boxes.size(), BrickBox{});
+            return shiftedBoxes;
+        };
+        const std::vector<BrickBox> pending = shiftBoxes(level.chunkDirty);
+        const std::vector<BrickBox> pendingBackground = shiftBoxes(level.chunkBackground);
+
+        level.originBrick = newOriginBrick;
+        level.gridOrigin = glm::vec3(newOriginBrick) * level.BrickSize();
+
+        // their GPU bits moved along
+        for (const BrickBox& box : pending) MarkChunksDirty(level, box.min, box.max);
+        for (const BrickBox& box : pendingBackground) MarkChunksDirty(level, box.min, box.max, true);
+
+        // ---- the slab that entered on each axis gets baked. The bricks just inside the old edge are baked too: they
+        // were baked without context beyond the old box edge (classify's region is clipped to the box), so their
+        // distances within HALO of it and their activity (one brick of dilation) can be wrong ----
+        const int edgeBricks = (HALO + BRICK_CORE - 1) / BRICK_CORE + 1;
+        for (int axis = 0; axis < 3; axis++) {
+            if (delta[axis] == 0) continue;
+            glm::ivec3 lo(0), hi(n - 1);
+            if (delta[axis] > 0) lo[axis] = std::max(n - delta[axis] - edgeBricks, 0);
+            else hi[axis] = std::min(-delta[axis] - 1 + edgeBricks, n - 1);
+            StampDirty(level, lo, hi, true); // background work: the coarser levels cover these bricks meanwhile
+        }
     }
 
     // Materials only affect shading, never the baked volume: edits apply without a rebake. A new set of surface
@@ -675,20 +870,27 @@ namespace core {
         UploadPrimitiveSlots();
 
         if (!autoRebake) return;
+        // the boxes only follow while bricks get rebaked: without autoRebake the new bricks would stay pending
+        if (followCamera) FollowCamera(cameraPos);
         if (dirty || fullRebakeRequested) {
             Bake(primitives);
             return;
         }
 
+        PollFreeListStats();
+        if (droppedBricks > 0) GrowBrickPool(); // a dropped brick renders as a hole until it's baked again
+
         bool anyPending = false;
         for (auto& level : treeLevels)
-            for (const auto& box : level.chunkDirty)
-                if (!box.Empty()) { anyPending = true; break; }
+        {
+            for (const auto& box : level.chunkDirty) if (!box.Empty()) { anyPending = true; break; }
+            for (const auto& box : level.chunkBackground) if (!box.Empty()) { anyPending = true; break; }
+        }
         if (!anyPending) { lastChunksProcessed = 0; return; }
 
         bool timed = !m_partialQueryInFlight;
         if (timed) glQueryCounter(m_partialQuery[0], GL_TIMESTAMP);
-        ProcessDirtyChunks(maxRebakeChunksPerFrame, cameraPos);
+        ProcessDirtyChunks(maxRebakeChunksPerFrame, followBricksPerFrame, cameraPos);
         if (timed) {
             glQueryCounter(m_partialQuery[1], GL_TIMESTAMP);
             m_partialQueryInFlight = true;
@@ -802,6 +1004,7 @@ namespace core {
             marchMaterial->SetVec3("_LevelGridOrigin" + index, level.gridOrigin);
             marchMaterial->SetFloat("_LevelVoxelSize" + index, level.voxelSize);
             marchMaterial->SetInt("_LevelGridBricks" + index, level.brickGridResolution);
+            marchMaterial->SetVec3("_LevelWrapOffset" + index, glm::vec3(level.WrapOffset()));
             marchMaterial->SetTexture3D("_LookupTex" + std::to_string(levelIndex), level.lookupTex.Id());
         }
         marchMaterial->SetInt("_ForceLevel", forceLevel);
@@ -866,11 +1069,5 @@ namespace core {
 
         glEnable(GL_DEPTH_TEST);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    }
-
-    void Raymarcher::SetWorldBounds(glm::vec3 min, glm::vec3 max) {
-        worldMin = min;
-        worldMax = max;
-        MarkDirty();
     }
 } // core

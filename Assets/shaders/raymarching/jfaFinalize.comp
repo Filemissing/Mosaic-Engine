@@ -4,7 +4,7 @@ layout (local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 #include "./include helpers/lookup.glsl"
 
 // one invocation per pool texel of the bricks being rebaked: (box bricks * BRICK_STORE) per axis
-layout(rgba16f, binding = 0) uniform readonly image3D finalSeeds; // chunk-local
+layout(rgba16f, binding = 0) uniform readonly image3D finalSeeds; // offset from the texel to its nearest seed
 layout(r8, binding = 1) uniform readonly image3D signTex;         // chunk-local
 layout(r16f, binding = 2) uniform writeonly image3D brickPoolTexOut;
 layout(rgba32f, binding = 3) uniform readonly image3D lookupTex;
@@ -15,6 +15,7 @@ layout(r8, binding = 6) uniform readonly image3D dirtyTex;
 uniform vec3 _GridOrigin;
 uniform float _VoxelSize;
 uniform int _GridBricks;
+uniform vec3 _WrapOffset;
 
 uniform vec3 _BoxMin;
 uniform vec3 _BoxDim;
@@ -31,8 +32,9 @@ void main() {
     ivec3 localOffset = gid - brickLocal * BRICK_STORE;
     ivec3 brickIndex = ivec3(_BoxMin) + brickLocal;
 
-    if (imageLoad(dirtyTex, brickIndex).r < 0.5) return;
-    vec4 lookup = imageLoad(lookupTex, brickIndex);
+    ivec3 texel = wrapBrick(brickIndex, ivec3(_WrapOffset), _GridBricks);
+    if (imageLoad(dirtyTex, texel).r < 0.5) return;
+    vec4 lookup = imageLoad(lookupTex, texel);
     if (lookup.w < 0.5) return; // inactive or pool full — no pool data to write
 
     ivec3 sourceVoxel = brickIndex * BRICK_CORE + localOffset;
@@ -40,7 +42,7 @@ void main() {
     ivec3 local = sourceVoxel - ivec3(_ChunkVoxelOrigin);
 
     vec4 seed = imageLoad(finalSeeds, local);
-    float dist = (seed.w > 0.5) ? length((vec3(local) - seed.xyz) * _VoxelSize) : _Truncation;
+    float dist = (seed.w > 0.5) ? length(seed.xyz * _VoxelSize) : _Truncation;
     dist = min(dist, _Truncation);
 
     float sign = imageLoad(signTex, local).r;
