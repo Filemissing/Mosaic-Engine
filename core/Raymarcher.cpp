@@ -576,9 +576,12 @@ namespace core {
 
         // ---- box moves: coarsest level first, so the level every other one falls back to is complete again quickly,
         // flying fast then costs detail but never leaves holes; nearest first within a level ----
+        const int coarsest = static_cast<int>(treeLevels.size()) - 1;
         std::sort(background.begin(), background.end(), [&](const DirtyChunk& a, const DirtyChunk& b) {
-            if (a.levelIndex != b.levelIndex) return a.levelIndex > b.levelIndex;
-            return distance2(a) < distance2(b);
+            const bool aFallback = a.levelIndex == coarsest, bFallback = b.levelIndex == coarsest;
+            if (aFallback != bFallback) return aFallback;                         // the fallback level first: no holes
+            if (a.levelIndex != b.levelIndex) return a.levelIndex < b.levelIndex; // then finest first
+            return distance2(a) < distance2(b);                                   // nearest first within a level
         });
         long long budget = backgroundBricks > 0 ? backgroundBricks : std::numeric_limits<long long>::max();
         for (const DirtyChunk& chunk : background) {
