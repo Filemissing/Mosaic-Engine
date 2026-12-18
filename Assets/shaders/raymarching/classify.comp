@@ -139,6 +139,11 @@ uniform float _HeightScale;
 #define TYPE_PLANE     7
 #define TYPE_TERRAIN   8
 
+// -- Operations --
+#define OP_UNION        0
+#define OP_SUBTRACT     1
+#define OP_INTERSECT    2
+
 struct Primitive {
     vec4 position;
     vec4 rotation;
@@ -343,6 +348,7 @@ Hit mapScene(vec3 p) {
         localP /= primitives[i].scale.xyz; // apply scale
 
         int type = int(primitives[i].position.w);
+        int operation = int(primitives[i].data.w);
 
         if (type == TYPE_SPHERE) {
             d = SphereSDF(localP, vec3(0.0), primitives[i].data.x);
@@ -399,9 +405,12 @@ Hit mapScene(vec3 p) {
             continue; // free slot or unknown type
         }
 
-        if (d < h.dist) {
-            h.dist = d;
-            h.id   = i; // stable slot index — march looks up the color from the same buffer
+        if (operation == OP_UNION) {
+            if (d < h.dist) { h.dist = d; h.id = i; }     // min(h, d)
+        } else if (operation == OP_SUBTRACT) {
+            if (-d > h.dist) { h.dist = -d; h.id = i; }   // max(h, -d): the cut face is this primitive's surface
+        } else if (operation == OP_INTERSECT) {
+            if (d > h.dist) { h.dist = d; h.id = i; }     // max(h, d)
         }
     }
 

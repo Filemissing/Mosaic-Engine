@@ -45,12 +45,7 @@ namespace editor::editorWindows {
         }
         ImGui::SameLine();
         if (ImGui::Button("Save")) {
-            if (!sceneName.empty()) {
-                SceneManager::SaveScene(Editor::activeScene, sceneName);
-            }
-            else {
-                ImGui::OpenPopup("Error");
-            }
+            SceneManager::SaveScene(Editor::activeScene, sceneName);
         }
 
         // Small popup for feedback

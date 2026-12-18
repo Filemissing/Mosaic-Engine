@@ -20,7 +20,7 @@ namespace editor {
         json sceneJson = json::object();
 
         std::string name;
-        if (sceneName != "") name = sceneName;
+        if (!sceneName.empty()) name = sceneName;
         else name = scene->name;
 
         sceneJson["name"] = name;

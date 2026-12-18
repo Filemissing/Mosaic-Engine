@@ -22,7 +22,7 @@ namespace core {
         glm::vec4 position; // xyz = position, w = type
         glm::vec4 rotation; // xyz = rotation
         glm::vec4 scale;    // xyz = scale
-        glm::vec4 data;     // xyz = data
+        glm::vec4 data;     // xyz = data, w = operation
         glm::vec4 color;    // xyz = color
     };
 
@@ -43,9 +43,16 @@ namespace core {
             Terrain
         };
 
+        enum OperationType {
+            Union,
+            Subtract,
+            Intersect
+        };
+
         PrimitiveType type = Sphere;
         glm::vec3 color = glm::vec3(1);
         glm::vec3 data = glm::vec3(1, 1, 1);
+        OperationType operationType = Union;
         std::string materialPath; // Assets/Materials/*.json, empty = default material
 
         GPUPrimitive GetGPUPrimitive() const;

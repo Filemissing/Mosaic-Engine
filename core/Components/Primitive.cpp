@@ -44,12 +44,14 @@ namespace core {
         primitive.position = glm::vec4(gameObject->transform.position, type);
         primitive.rotation = glm::vec4(gameObject->transform.rotation, 0);
         primitive.scale = glm::vec4(gameObject->transform.scale, 0);
-        primitive.data = glm::vec4(data, 0);
+        primitive.data = glm::vec4(data, operationType);
         primitive.color = glm::vec4(color, 0);
         return primitive;
     }
 
     std::optional<AABB> Primitive::GetWorldBounds() const {
+        if (operationType == Intersect) return std::nullopt; // Intersect operation reaches unbounded distance
+
         // local bounds per type, read off the SDFs in classify.comp (before scaling)
         const glm::vec3 d = glm::abs(data);
         glm::vec3 localMin, localMax;
@@ -81,7 +83,7 @@ namespace core {
 
 
     void Primitive::OnInspectorGUI() {
-        static const char* lightTypeLabels[] = {
+        static const char* primitiveTypeLabels[] = {
             "Sphere",
             "Box",
             "Pyramid",
@@ -93,15 +95,32 @@ namespace core {
             "Terrain"
         };
 
-        int value = static_cast<int>(type);
+        int primitiveValue = static_cast<int>(type);
 
         if (ImGui::Combo(
             "primitiveType",
-            &value,
-            lightTypeLabels,
-            IM_ARRAYSIZE(lightTypeLabels)))
+            &primitiveValue,
+            primitiveTypeLabels,
+            IM_ARRAYSIZE(primitiveTypeLabels)))
         {
-            type = static_cast<PrimitiveType>(value);
+            type = static_cast<PrimitiveType>(primitiveValue);
+        }
+
+        static const char* operationTypeLabels[] = {
+            "Union",
+            "Subtraction",
+            "Intersection"
+        };
+
+        int operationValue = static_cast<int>(operationType);
+
+        if (ImGui::Combo(
+            "operationType",
+            &operationValue,
+            operationTypeLabels,
+            IM_ARRAYSIZE(operationTypeLabels)))
+        {
+            operationType = static_cast<OperationType>(operationValue);
         }
 
         ImGui::SliderFloat3("color", glm::value_ptr(color), 0.0f, 1.0f);
@@ -124,6 +143,7 @@ namespace core {
         nlohmann::json json;
         json["type"] = "Primitive";
         json["primitiveType"] = type;
+        json["operationType"] = operationType;
         json["color"] = {};
 
         json["color"]["r"] = color.r;
@@ -141,6 +161,7 @@ namespace core {
     }
     void Primitive::Deserialize(const nlohmann::json& json) {
         type = json["primitiveType"];
+        operationType = json["operationType"];
 
         color = glm::vec3(
             json["color"]["r"],

@@ -271,15 +271,21 @@ namespace core {
         static_assert(sizeof(GPUPrimitive) == 80);
 
         std::unordered_map<Primitive*, bool> present;
-        for (Primitive* p : primitives) {
+        for (uint32_t order = 0; order < primitives.size(); order++) {
+            Primitive* p = primitives[order];
             present[p] = true;
-            if (slotOf.find(p) != slotOf.end()) continue;
+            auto found = slotOf.find(p);
+            if (found != slotOf.end()) {
+                slots[found->second].order = order; // removals earlier in the list shift it, the relative order stays
+                continue;
+            }
 
             uint32_t s;
             if (!freePrimitiveSlots.empty()) { s = freePrimitiveSlots.back(); freePrimitiveSlots.pop_back(); }
             else { s = static_cast<uint32_t>(slots.size()); slots.emplace_back(); }
             slots[s] = PrimitiveSlot{};
             slots[s].used = true;
+            slots[s].order = order; // a reused slot can sit anywhere in slot order, the edit order comes from the scene
             slotOf[p] = s;
         }
 
@@ -308,7 +314,10 @@ namespace core {
         primitivesBuffer.Upload(gpuSlots);
         primitivesBuffer.Bind();
     }
-    void Raymarcher::UploadPrimitiveIndices(const std::vector<uint32_t>& indices) {
+    // classify applies the operations (union, subtract, intersect) in list order, so every pass has to see the slots in
+    // the same edit order: the scene's, not slot order (freed slots get reused) or slotOf's (unordered)
+    void Raymarcher::UploadPrimitiveIndices(std::vector<uint32_t> indices) {
+        std::sort(indices.begin(), indices.end(), [&](uint32_t a, uint32_t b) { return slots[a].order < slots[b].order; });
         primitiveIndexBuffer.Upload(indices);
         primitiveIndexBuffer.Bind();
         classifyShader->SetInt("primIndexCount", static_cast<int>(indices.size()));

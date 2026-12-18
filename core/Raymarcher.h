@@ -71,6 +71,7 @@ namespace core {
             GPUPrimitive bakedGpu{};
             AABB aabb{};               // world bounds of the baked state (unused when unbounded)
             bool unbounded = false;    // plane/terrain: changes need a full rebake
+            uint32_t order = 0;        // position in the scene's primitive list: the edit order classify applies operations in
         };
         gl::StorageBuffer primitivesBuffer{gl::ssbo::Primitives}; // SSBO binding 0, one GPUPrimitive per slot (free slots have type -1)
         gl::StorageBuffer primitiveIndexBuffer{gl::ssbo::PrimitiveIndices}; // SSBO binding 2, slots classify has to evaluate for the current dispatch
@@ -81,7 +82,7 @@ namespace core {
 
         void SyncPrimitiveSlots(const std::vector<Primitive*>& primitives);
         void UploadPrimitiveSlots();
-        void UploadPrimitiveIndices(const std::vector<uint32_t>& indices);
+        void UploadPrimitiveIndices(std::vector<uint32_t> indices); // sorted into edit order before the upload
 
         // brick pool (persistent)
         static constexpr int BRICK_CORE = 8;
